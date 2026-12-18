@@ -198,22 +198,45 @@ greeter_uid() {
 
 BIN=""
 
+# binary_is_stale: true when a Go source file is newer than the binary.
+binary_is_stale() {
+  local bin="$1" f
+  for f in "$ROOT"/*.go "$ROOT"/go.mod; do
+    if [[ -e "$f" && "$f" -nt "$bin" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 resolve_binary() {
   local repo_bin="${ROOT}/${APP}"
+  BIN="$repo_bin"
   if [[ -x "$repo_bin" ]]; then
-    info "Using existing binary: $repo_bin"
-    BIN="$repo_bin"
-    return 0
-  fi
-  if [[ "$DRY" -eq 1 ]]; then
-    info "Plan: build via 'bash build.sh' (Docker), no prebuilt binary found."
-    BIN="$repo_bin"
-    return 0
-  fi
-  info "No prebuilt binary found. Building with build.sh (Docker)..."
-  if ! command -v docker >/dev/null 2>&1; then
-    error "Binary not found and build unavailable"
-    exit 1
+    if ! binary_is_stale "$repo_bin"; then
+      info "Using existing binary: $repo_bin"
+      return 0
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+      warn "Sources are newer than $repo_bin, but Docker is not available to rebuild."
+      warn "Using the existing binary. Rebuild with: bash build.sh"
+      return 0
+    fi
+    if [[ "$DRY" -eq 1 ]]; then
+      info "Plan: rebuild via 'bash build.sh' (sources are newer than the binary)."
+      return 0
+    fi
+    info "Sources are newer than the binary. Rebuilding with build.sh (Docker)..."
+  else
+    if [[ "$DRY" -eq 1 ]]; then
+      info "Plan: build via 'bash build.sh' (Docker), no prebuilt binary found."
+      return 0
+    fi
+    info "No prebuilt binary found. Building with build.sh (Docker)..."
+    if ! command -v docker >/dev/null 2>&1; then
+      error "Binary not found and build unavailable"
+      exit 1
+    fi
   fi
   ( cd "$ROOT" && bash build.sh )
   if [[ ! -x "$repo_bin" ]]; then
@@ -367,6 +390,9 @@ ensure_input_group() {
   fi
 }
 
+# Set to 1 when add_user_to_group really added the greeter user.
+GDM_INPUT_ADDED=0
+
 add_user_to_group() {
   local u="$1"
   if id -nG "$u" | tr ' ' '\n' | grep -qx "input"; then
@@ -378,6 +404,7 @@ add_user_to_group() {
     return 0
   fi
   if sudo_run usermod -aG input "$u"; then
+    GDM_INPUT_ADDED=1
     info "Added '$u' to 'input' group."
   else
     error "Failed to add user to group"
@@ -408,17 +435,20 @@ disable_shortcuts() {
     return 0
   fi
   mkdir -p "$CONF_DIR"
-  if [[ -e "$backup" ]]; then
-    cp -f "$backup" "$backup.$ts"
+  # Keep the first backup: on a reinstall the shortcuts are already '[]',
+  # and a new backup would replace the user's original values.
+  if [[ -s "$backup" ]]; then
+    info "Keeping the existing shortcut backup: $backup"
+  else
+    local tmp
+    tmp="$(mktemp "${CONF_DIR}/shortcuts.backup.XXXXXX")" || { error "Failed to create temp file"; return 1; }
+    chmod 600 "$tmp"
+    {
+      echo "# ${APP} — previous GNOME language-switching shortcuts (backed up $ts)"
+      echo "gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"$val1\""
+      echo "gsettings set org.gnome.desktop.wm.keybindings switch-input-source-backward \"$val2\""
+    } > "$tmp" && mv -f "$tmp" "$backup" || { rm -f "$tmp"; error "Failed to write backup"; return 1; }
   fi
-  local tmp
-  tmp="$(mktemp "${CONF_DIR}/shortcuts.backup.XXXXXX")" || { error "Failed to create temp file"; return 1; }
-  chmod 600 "$tmp"
-  {
-    echo "# ${APP} — previous GNOME language-switching shortcuts (backed up $ts)"
-    echo "gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"$val1\""
-    echo "gsettings set org.gnome.desktop.wm.keybindings switch-input-source-backward \"$val2\""
-  } > "$tmp" && mv -f "$tmp" "$backup" || { rm -f "$tmp"; error "Failed to write backup"; return 1; }
   if gsettings set org.gnome.desktop.wm.keybindings switch-input-source "[]"; then
     info "Disabled 'switch-input-source'."
   else
@@ -438,6 +468,16 @@ disable_shortcuts() {
 write_user_state() {
   # records exactly what the user-mode install changed, for clean rollback
   local st="$CONF_DIR/install-state"
+  if [[ "$DRY" -eq 1 ]]; then
+    info "Plan: write state to $st"
+    return 0
+  fi
+  # A reinstall finds the user already in 'input'; keep the flag from the
+  # first install so --uninstall still removes the group it added.
+  local input_added=0
+  if [[ "$INPUT_ACTIVE" -eq 0 ]] || { [[ -f "$st" ]] && grep -q '^INPUT_USER_ADDED=1$' "$st"; }; then
+    input_added=1
+  fi
   mkdir -p "$CONF_DIR"
   local tmp
   tmp="$(mktemp "${CONF_DIR}/install-state.XXXXXX")" || { error "Failed to create temp file"; return 1; }
@@ -445,10 +485,23 @@ write_user_state() {
   {
     echo "MODE=user"
     echo "BINARY_USER=1"
-    [[ "$INPUT_ACTIVE" -eq 0 ]] && echo "INPUT_USER_ADDED=1"
+    if [[ "$input_added" -eq 1 ]]; then echo "INPUT_USER_ADDED=1"; fi
     echo "SHORTCUTS_BACKUP=$CONF_DIR/shortcuts.backup"
   } > "$tmp" && mv -f "$tmp" "$st" || { rm -f "$tmp"; error "Failed to write state"; return 1; }
   info "Install state written to $st (used by --uninstall)"
+}
+
+# Print a root-owned file (mode 600) from the system state dir; empty if absent.
+read_sys_file() {
+  local f="$1"
+  [[ -e "$f" ]] || return 0
+  if [[ -r "$f" ]]; then
+    cat "$f"
+    return 0
+  fi
+  local -a s=(sudo)
+  if [[ ! -t 0 ]]; then s=(sudo -n); fi
+  "${s[@]}" cat "$f" 2>/dev/null || true
 }
 
 write_system_state() {
@@ -458,6 +511,12 @@ write_system_state() {
     info "Plan: write state to $st"
     return 0
   fi
+  # Keep INPUT_GDM_ADDED from the first install: a reinstall finds the
+  # greeter user already in 'input'.
+  local gdm_added="$GDM_INPUT_ADDED"
+  if grep -q '^INPUT_GDM_ADDED=1$' <<<"$(read_sys_file "$st")"; then
+    gdm_added=1
+  fi
   sudo_run mkdir -p "$SYS_STATE_DIR"
   local tmp
   tmp="$(sudo_run mktemp "${SYS_STATE_DIR}/install-state.XXXXXX")" || { error "Failed to create temp file"; return 1; }
@@ -466,7 +525,7 @@ write_system_state() {
     echo "MODE=system"
     echo "BINARY_SYSTEM=1"
     echo "GREETER_USER=$GREETER_USER"
-    echo "INPUT_GDM_ADDED=1"
+    if [[ "$gdm_added" -eq 1 ]]; then echo "INPUT_GDM_ADDED=1"; fi
     echo "GDM_SHORTCUTS_BACKUP=$SYS_STATE_DIR/gdm-shortcuts.backup"
   } | sudo_run tee "$tmp" >/dev/null && sudo_run mv -f "$tmp" "$st" || { sudo_run rm -f "$tmp"; error "Failed to write state"; return 1; }
   info "Install state written to $st (used by --uninstall)"
@@ -495,14 +554,22 @@ disable_greeter_shortcuts() {
     info "Plan: disable greeter switch-input-source via $bus"
     return 0
   fi
-  local val
-  val="$(sudo -u "$GREETER_USER" env "${envs[@]}" gsettings get org.gnome.desktop.wm.keybindings switch-input-source 2>/dev/null || echo '@as []')"
-  sudo_run mkdir -p "$SYS_STATE_DIR"
-  local tmp
-  tmp="$(sudo_run mktemp "${SYS_STATE_DIR}/gdm-shortcuts.backup.XXXXXX")" || { error "Failed to create temp file"; return 1; }
-  sudo_run chmod 600 "$tmp"
-  echo "gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"$val\"" \
-    | sudo_run tee "$tmp" >/dev/null && sudo_run mv -f "$tmp" "$backup" || { sudo_run rm -f "$tmp"; error "Failed to write backup"; return 1; }
+  # Keep the first backup: on a reinstall the greeter shortcuts are already '[]'.
+  if [[ -n "$(read_sys_file "$backup")" ]]; then
+    info "Keeping the existing greeter shortcut backup: $backup"
+  else
+    local val val2
+    val="$(sudo -u "$GREETER_USER" env "${envs[@]}" gsettings get org.gnome.desktop.wm.keybindings switch-input-source 2>/dev/null || echo '@as []')"
+    val2="$(sudo -u "$GREETER_USER" env "${envs[@]}" gsettings get org.gnome.desktop.wm.keybindings switch-input-source-backward 2>/dev/null || echo '@as []')"
+    sudo_run mkdir -p "$SYS_STATE_DIR"
+    local tmp
+    tmp="$(sudo_run mktemp "${SYS_STATE_DIR}/gdm-shortcuts.backup.XXXXXX")" || { error "Failed to create temp file"; return 1; }
+    sudo_run chmod 600 "$tmp"
+    printf '%s\n' \
+      "gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"$val\"" \
+      "gsettings set org.gnome.desktop.wm.keybindings switch-input-source-backward \"$val2\"" \
+      | sudo_run tee "$tmp" >/dev/null && sudo_run mv -f "$tmp" "$backup" || { sudo_run rm -f "$tmp"; error "Failed to write backup"; return 1; }
+  fi
   if sudo -u "$GREETER_USER" env "${envs[@]}" gsettings set org.gnome.desktop.wm.keybindings switch-input-source "[]" \
      && sudo -u "$GREETER_USER" env "${envs[@]}" gsettings set org.gnome.desktop.wm.keybindings switch-input-source-backward "[]"; then
     info "Disabled language-switch shortcut for greeter ($GREETER_USER)."
@@ -711,6 +778,22 @@ resolve_extension_src() {
   return 1
 }
 
+# ext_dbus_ok: the extension answers GetCurrent() on the session bus.
+ext_dbus_ok() {
+  command -v gdbus >/dev/null 2>&1 &&
+    gdbus call --session --dest org.gnome.Shell \
+      --object-path /org/gnome/Shell/Extensions/GnomeLayoutSwitch \
+      --method org.gnome.Shell.Extensions.GnomeLayoutSwitch.GetCurrent >/dev/null 2>&1
+}
+
+# ext_enabled: the extension runs. gnome-extensions info prints the state as
+# ENABLED on GNOME 42-45 and ACTIVE on 46+; the label before it is translated,
+# the value is not.
+ext_enabled() {
+  ext_dbus_ok && return 0
+  gnome-extensions info "$EXT_UUID" 2>/dev/null | grep -wE 'ENABLED|ACTIVE' >/dev/null
+}
+
 install_extension() {
   step "Installing GNOME Shell extension (${EXT_UUID})"
   local EXT_SRC
@@ -746,10 +829,10 @@ install_extension() {
     local max_attempts=10
     # Try gnome-extensions enable first
     gnome-extensions enable "$EXT_UUID" >/dev/null 2>&1 || true
-    # Poll for ENABLED state
+    # Poll until the extension runs (ENABLED on GNOME 42-45, ACTIVE on 46+)
     while [[ $attempt -lt $max_attempts ]]; do
       sleep 0.5
-      if gnome-extensions info "$EXT_UUID" 2>/dev/null | grep -q "Стан: ENABLED\|State: ENABLED"; then
+      if ext_enabled; then
         enabled=1
         break
       fi
@@ -758,13 +841,13 @@ install_extension() {
     if [[ $enabled -eq 1 ]]; then
       info "GNOME extension enabled: $EXT_UUID"
     else
-      warn "gnome-extensions enable did not report ENABLED in time, trying D-Bus fallback..."
+      warn "gnome-extensions enable did not take effect in time, trying D-Bus fallback..."
       # Fallback: direct D-Bus call to shell (works if standalone service hasn't claimed the name yet)
       if gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
            --method org.gnome.Shell.Extensions.EnableExtension "$EXT_UUID" >/dev/null 2>&1; then
         # Wait briefly for state to propagate
         sleep 1
-        if gnome-extensions info "$EXT_UUID" 2>/dev/null | grep -q "Стан: ENABLED\|State: ENABLED"; then
+        if ext_enabled; then
           info "GNOME extension enabled via D-Bus fallback: $EXT_UUID"
           enabled=1
         fi
@@ -782,10 +865,7 @@ check_backend() {
   # Retry D-Bus check a few times (extension D-Bus export may lag behind enable)
   local attempt=0 max_attempts=6
   while [[ $attempt -lt $max_attempts ]]; do
-    if command -v gdbus >/dev/null 2>&1 &&
-       gdbus call --session --dest org.gnome.Shell \
-         --object-path /org/gnome/Shell/Extensions/GnomeLayoutSwitch \
-         --method org.gnome.Shell.Extensions.GnomeLayoutSwitch.GetCurrent >/dev/null 2>&1; then
+    if ext_dbus_ok; then
       v_pass "extension D-Bus (GnomeLayoutSwitch.GetCurrent) reachable"
       return 0
     fi
@@ -826,7 +906,7 @@ verify() {
       *)      v_warn "service is not running yet — it starts on next login" ;;
     esac
     if command -v journalctl >/dev/null 2>&1; then
-      if journalctl --user -u "$SERVICE" --since "10 minutes ago" -p err --no-pager 2>/dev/null | grep -q .; then
+      if journalctl --user -u "$SERVICE" --since "10 minutes ago" -p err --no-pager -q 2>/dev/null | grep . >/dev/null; then
         v_warn "recent errors in the service log"
       else
         v_pass "no recent errors in the service log"
@@ -921,12 +1001,23 @@ restore_shortcuts() {
   if [[ ! -f "$backup" ]]; then
     return 0
   fi
-  info "Restoring GNOME shortcuts from $backup"
+  # Older installers replaced the backup on every reinstall and kept the
+  # previous one as shortcuts.backup.<date>-<time>. The oldest of those holds
+  # the user's original shortcuts.
+  local src="$backup" old
+  local -a dated=()
+  for old in "$backup".[0-9]*-[0-9]*; do
+    if [[ -f "$old" ]]; then dated+=("$old"); fi
+  done
+  if [[ ${#dated[@]} -gt 0 ]]; then
+    src="$(printf '%s\n' "${dated[@]}" | sort | head -n 1)"
+  fi
+  info "Restoring GNOME shortcuts from $src"
   if [[ "$DRY" -eq 1 ]]; then
-    info "Plan: bash '$backup' && rm -f '$backup'"
+    info "Plan: bash '$src' && rm -f '$backup' '$backup'.*"
     return 0
   fi
-  if bash "$backup" 2>/dev/null; then
+  if bash "$src" 2>/dev/null; then
     info "GNOME shortcuts restored."
     rm -f "$backup"
     rm -f "$backup".*
@@ -1059,7 +1150,18 @@ rollback_system() {
 
   step "Rolling back system install"
 
-  # 1) stop + disable + remove the system service unit (always try)
+  # A user-only install leaves nothing here: skip, so no sudo prompt.
+  if [[ ! -e "$SYS_UNIT_DIR/$SERVICE" && ! -e "$SYS_INSTALL_DIR/$APP" \
+        && ! -L "$SYS_INSTALL_DIR/$APP" && ! -d "$SYS_STATE_DIR" ]]; then
+    info "No system install found."
+    return 0
+  fi
+
+  # Read the root-owned state before step 4 deletes it.
+  local state
+  state="$(read_sys_file "$st")"
+
+  # 1) stop + disable + remove the system service unit
   if [[ "$DRY" -eq 1 ]]; then
     info "Plan: sudo systemctl stop/disable $SERVICE; rm -f $SYS_UNIT_DIR/$SERVICE; daemon-reload"
   else
@@ -1094,9 +1196,9 @@ rollback_system() {
   fi
 
   # 3) greeter group removal (only if the installer added them)
-  if [[ -f "$st" ]] && grep -q '^INPUT_GDM_ADDED=1$' "$st"; then
+  if grep -q '^INPUT_GDM_ADDED=1$' <<<"$state"; then
     local gu
-    gu="$(sed -n 's/^GREETER_USER=//p' "$st")"
+    gu="$(sed -n 's/^GREETER_USER=//p' <<<"$state")"
     if [[ -n "$gu" ]] && id -nG "$gu" 2>/dev/null | tr ' ' '\n' | grep -qx "input"; then
       if [[ "$DRY" -eq 1 ]]; then
         info "Plan: sudo gpasswd -d $gu input"

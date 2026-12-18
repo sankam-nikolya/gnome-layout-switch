@@ -196,28 +196,25 @@ func callExtension(method string) ([]byte, error) {
 
 // checkExtension reports whether the own GNOME Shell extension is available
 // and prints diagnostic information. Used by -check flag and at startup.
+//
+// The D-Bus call is the real test. The state that gnome-extensions info
+// prints is only diagnostics: it is ENABLED on GNOME 42–45, ACTIVE on 46+.
 func checkExtension() (ok bool, detail string) {
-	// 1. Is the extension known to gnome-extensions?
-	out, err := exec.Command("gnome-extensions", "info", extUUID).CombinedOutput()
-	info := strings.TrimSpace(string(out))
-
-	if err != nil {
-		return false, fmt.Sprintf("extension %s not installed (gnome-extensions info failed: %v)", extUUID, err)
+	out, err := callExtension("GetCurrent")
+	if err == nil {
+		return true, fmt.Sprintf("extension OK (GetCurrent → %s)", strings.TrimSpace(string(out)))
 	}
 
-	enabled := strings.Contains(strings.ToLower(info), "state: enabled") ||
-		strings.Contains(info, "ENABLED")
-	if !enabled {
-		return false, fmt.Sprintf("extension %s installed but not enabled:\n%s\nRun: gnome-extensions enable %s", extUUID, info, extUUID)
+	dbusErr := fmt.Sprintf("%v: %s", err, strings.TrimSpace(string(out)))
+
+	info, infoErr := exec.Command("gnome-extensions", "info", extUUID).CombinedOutput()
+	if infoErr != nil {
+		return false, fmt.Sprintf("extension %s is not installed or the session bus is not available (gnome-extensions info failed: %v)\nD-Bus call failed: %s", extUUID, infoErr, dbusErr)
 	}
 
-	// 2. Can we call GetCurrent() on the session bus?
-	out, err = callExtension("GetCurrent")
-	if err != nil {
-		return false, fmt.Sprintf("extension enabled but D-Bus call failed: %v\nOutput: %s\nCheck `gnome-extensions info %s`; on Wayland, log out and back in after enabling.", err, strings.TrimSpace(string(out)), extUUID)
-	}
-
-	return true, fmt.Sprintf("extension OK (GetCurrent → %s)", strings.TrimSpace(string(out)))
+	return false, fmt.Sprintf("extension %s does not answer on D-Bus: %s\n%s\n"+
+		"Run: gnome-extensions enable %s; on Wayland, log out and back in after enabling.",
+		extUUID, dbusErr, strings.TrimSpace(string(info)), extUUID)
 }
 
 // handleKey tracks the press state of the two configured keys and calls
