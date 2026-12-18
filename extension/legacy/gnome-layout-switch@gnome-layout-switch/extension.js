@@ -34,17 +34,9 @@ function getManager() {
 }
 
 function getSources() {
-    const manager = getManager();
-    const sources = manager.inputSources;
-    const list = [];
-    const keys = Object.keys(sources);
-    for (let i = 0; i < keys.length; i++) {
-        list.push(sources[keys[i]]);
-    }
-    list.sort(function (a, b) {
+    return Object.values(getManager().inputSources).sort(function (a, b) {
         return a.index - b.index;
     });
-    return list;
 }
 
 const LayoutSwitchService = {

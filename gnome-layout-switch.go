@@ -17,6 +17,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -28,16 +29,18 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 )
 
+// appVersion is a var, not a const, so the build can set it with
+// -ldflags "-X main.appVersion=...".
+var appVersion = "1.4.1"
+
 const (
-	appName    = "gnome-layout-switch"
-	appVersion = "1.4.1"
+	appName = "gnome-layout-switch"
 
 	// Own extension D-Bus names.
 	extDest       = "org.gnome.Shell"
@@ -83,11 +86,6 @@ var (
 	key1Pressed = false
 	key2Pressed = false
 	canSwitch   = false
-
-	// gdbus command templates for reuse.
-	extNextCmdTmpl *exec.Cmd
-	extPrevCmdTmpl *exec.Cmd
-	extGetCmdTmpl  *exec.Cmd
 )
 
 // defaultConfigPath returns the default configuration file path.
@@ -144,23 +142,6 @@ func isWayland() bool {
 	return os.Getenv("WAYLAND_DISPLAY") != ""
 }
 
-// initGdbusTemplates creates and caches gdbus command templates at startup
-// to avoid allocation overhead on each layout switch.
-func initGdbusTemplates() {
-	baseArgs := []string{"call", "--session", "--dest", extDest}
-
-	// Own extension: Next / Previous / GetCurrent
-	extNextCmdTmpl = exec.Command("gdbus", append(baseArgs,
-		"--object-path", extObjectPath,
-		"--method", extIface+".Next")...)
-	extPrevCmdTmpl = exec.Command("gdbus", append(baseArgs,
-		"--object-path", extObjectPath,
-		"--method", extIface+".Previous")...)
-	extGetCmdTmpl = exec.Command("gdbus", append(baseArgs,
-		"--object-path", extObjectPath,
-		"--method", extIface+".GetCurrent")...)
-}
-
 // switchLayout switches the GNOME keyboard layout via the bundled Shell extension.
 // Logs an error with installation hints if the D-Bus call fails.
 func switchLayout() {
@@ -182,7 +163,7 @@ func switchLayout() {
 // tryExtensionNext calls the own extension's Next() method via D-Bus.
 // Returns true if the call succeeded (layout was switched).
 func tryExtensionNext() bool {
-	out, err := runGdbus(extNextCmdTmpl)
+	out, err := callExtension("Next")
 	if err != nil {
 		if cfg.Debug {
 			log.Printf("Own extension Next() failed: %v", err)
@@ -198,14 +179,13 @@ func tryExtensionNext() bool {
 	return true
 }
 
-// runGdbus executes a gdbus template and returns combined output.
-func runGdbus(tmpl *exec.Cmd, extraArgs ...string) ([]byte, error) {
-	cmd := *tmpl
-
-	cmd.Args = append([]string{}, tmpl.Args...)
-	if len(extraArgs) > 0 {
-		cmd.Args = append(cmd.Args, extraArgs...)
-	}
+// callExtension calls one method of the bundled extension's D-Bus interface
+// through gdbus and returns the combined output.
+func callExtension(method string) ([]byte, error) {
+	cmd := exec.Command("gdbus", "call", "--session",
+		"--dest", extDest,
+		"--object-path", extObjectPath,
+		"--method", extIface+"."+method)
 
 	if cfg.Debug {
 		log.Printf("Trying: %s", strings.Join(cmd.Args, " "))
@@ -232,7 +212,7 @@ func checkExtension() (ok bool, detail string) {
 	}
 
 	// 2. Can we call GetCurrent() on the session bus?
-	out, err = runGdbus(extGetCmdTmpl)
+	out, err = callExtension("GetCurrent")
 	if err != nil {
 		return false, fmt.Sprintf("extension enabled but D-Bus call failed: %v\nOutput: %s\nCheck `gnome-extensions info %s`; on Wayland, log out and back in after enabling.", err, strings.TrimSpace(string(out)), extUUID)
 	}
@@ -240,58 +220,58 @@ func checkExtension() (ok bool, detail string) {
 	return true, fmt.Sprintf("extension OK (GetCurrent → %s)", strings.TrimSpace(string(out)))
 }
 
-// processEvent handles xinput events for the X11 mode.
-// Tracks key press/release state for the two configured keys and triggers
-// switchLayout() when both keys are pressed together (chord detection).
-func processEvent(event *EventData) {
-	if event.Type == "" {
+// handleKey tracks the press state of the two configured keys and calls
+// switchLayout() when the chord is released. Any other key pressed during
+// the chord cancels the switch, so Ctrl+Shift+<key> shortcuts still work.
+// Both backends (xinput on X11, /dev/input on Wayland) feed this function.
+func handleKey(code uint16, down bool) {
+	_, isKey1 := key1Set[code]
+	_, isKey2 := key2Set[code]
+
+	if down {
+		switch {
+		case isKey1:
+			key1Pressed = true
+			canSwitch = key2Pressed
+		case isKey2:
+			key2Pressed = true
+			canSwitch = key1Pressed
+		default:
+			canSwitch = false
+		}
+
 		return
 	}
 
-	if event.Type == "RawKeyPress" {
-		dumpEvent(event)
+	doSwitch := false
 
-		if _, ok := key1Set[event.Detail]; ok {
-			key1Pressed = true
-			canSwitch = key2Pressed
-
-			return
-		}
-
-		if _, ok := key2Set[event.Detail]; ok {
-			key2Pressed = true
-			canSwitch = key1Pressed
-
-			return
-		}
-
-		canSwitch = false
+	if isKey1 {
+		doSwitch = key2Pressed
+		key1Pressed = false
 	}
 
-	if event.Type == "RawKeyRelease" {
+	if isKey2 {
+		doSwitch = doSwitch || key1Pressed
+		key2Pressed = false
+	}
+
+	if canSwitch && doSwitch {
+		onSwitch()
+	}
+}
+
+// onSwitch is called when the chord fires. Tests replace it.
+var onSwitch = switchLayout
+
+// processEvent handles xinput events for the X11 mode.
+func processEvent(event *EventData) {
+	switch event.Type {
+	case "RawKeyPress":
 		dumpEvent(event)
-
-		doSwitch := false
-
-		if _, ok := key1Set[event.Detail]; ok {
-			if key2Pressed {
-				doSwitch = true
-			}
-
-			key1Pressed = false
-		}
-
-		if _, ok := key2Set[event.Detail]; ok {
-			if key1Pressed {
-				doSwitch = true
-			}
-
-			key2Pressed = false
-		}
-
-		if canSwitch && doSwitch {
-			switchLayout()
-		}
+		handleKey(event.Detail, true)
+	case "RawKeyRelease":
+		dumpEvent(event)
+		handleKey(event.Detail, false)
 	}
 }
 
@@ -299,10 +279,13 @@ const (
 	EvTypeKey      = 1
 	EvValueKeyDown = 1
 	EvValueKeyUp   = 0
+
+	// inputEventSize is sizeof(struct input_event) on 64-bit Linux.
+	inputEventSize = 24
 )
 
 // InputEvent represents a raw Linux input event from /dev/input/eventX.
-// Matches the struct layout of struct input_event from linux/input.h (20 bytes total).
+// Matches the struct layout of struct input_event from linux/input.h (24 bytes on 64-bit).
 // Layout on Ubuntu's standard 64-bit x86_64/aarch64 ABI:
 // timeval (sec int64 + usec int64) + type (uint16) + code (uint16) + value (int32) = 24 bytes.
 // Using uint32 for Usec incorrectly made the record 20 bytes and desynchronized
@@ -362,9 +345,12 @@ func directEvent(paths []string) {
 		os.Exit(0)
 	}()
 
-	event := InputEvent{}
+	// One read() returns as many whole events as fit in the buffer; a single
+	// key press produces three (EV_MSC, EV_KEY, EV_SYN).
+	buf := make([]byte, inputEventSize*64)
+
 	for {
-		err = binary.Read(file, binary.LittleEndian, &event)
+		n, err := file.Read(buf)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				log.Println("Input device closed (EOF).")
@@ -374,116 +360,149 @@ func directEvent(paths []string) {
 			log.Fatal(err)
 		}
 
-		if event.Type == EvTypeKey && (event.Value == EvValueKeyDown || event.Value == EvValueKeyUp) {
-			if cfg.Debug {
-				tp := "Up"
-				if event.Value == EvValueKeyDown {
-					tp = "Down"
-				}
-
-				log.Printf("Key Code: %d %s", event.Code, tp)
-			}
-
-			processDirectEvent(event)
+		for off := 0; off+inputEventSize <= n; off += inputEventSize {
+			processDirectEvent(decodeInputEvent(buf[off : off+inputEventSize]))
 		}
+	}
+}
+
+// decodeInputEvent decodes one little-endian struct input_event (24 bytes).
+func decodeInputEvent(b []byte) InputEvent {
+	return InputEvent{
+		Sec:   int64(binary.LittleEndian.Uint64(b[0:8])),
+		Usec:  int64(binary.LittleEndian.Uint64(b[8:16])),
+		Type:  binary.LittleEndian.Uint16(b[16:18]),
+		Code:  binary.LittleEndian.Uint16(b[18:20]),
+		Value: int32(binary.LittleEndian.Uint32(b[20:24])),
 	}
 }
 
 // processDirectEvent handles raw Linux input events for the Wayland mode.
-// Similar to processEvent but works with InputEvent from /dev/input/eventX.
-// Uses direct uint16 keycode lookup.
+// Only EV_KEY press and release are used; autorepeat (value 2) is ignored.
 func processDirectEvent(event InputEvent) {
-	keycode := event.Code
-
-	if event.Value == EvValueKeyDown {
-		if _, ok := key1Set[keycode]; ok {
-			key1Pressed = true
-			canSwitch = key2Pressed
-
-			return
-		}
-
-		if _, ok := key2Set[keycode]; ok {
-			key2Pressed = true
-			canSwitch = key1Pressed
-
-			return
-		}
-
-		canSwitch = false
+	if event.Type != EvTypeKey || (event.Value != EvValueKeyDown && event.Value != EvValueKeyUp) {
+		return
 	}
 
-	if event.Value == EvValueKeyUp {
-		doSwitch := false
+	down := event.Value == EvValueKeyDown
 
-		if _, ok := key1Set[keycode]; ok {
-			if key2Pressed {
-				doSwitch = true
-			}
-
-			key1Pressed = false
+	if cfg.Debug {
+		tp := "Up"
+		if down {
+			tp = "Down"
 		}
 
-		if _, ok := key2Set[keycode]; ok {
-			if key1Pressed {
-				doSwitch = true
-			}
-
-			key2Pressed = false
-		}
-
-		if canSwitch && doSwitch {
-			switchLayout()
-		}
+		log.Printf("Key Code: %d %s", event.Code, tp)
 	}
+
+	handleKey(event.Code, down)
 }
 
+// parseXInputDetail parses "detail: 37" and returns the keycode.
+// Text after the digits is ignored.
+func parseXInputDetail(s string) (uint16, bool) {
+	rest, ok := strings.CutPrefix(s, "detail:")
+	if !ok {
+		return 0, false
+	}
+
+	rest = strings.TrimLeft(rest, " \t")
+
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+
+	n, err := strconv.ParseUint(rest[:end], 10, 16)
+	if err != nil {
+		return 0, false
+	}
+
+	return uint16(n), true
+}
+
+// rawKeyType returns the event type for "RawKeyPress" or "RawKeyRelease",
+// and "" for any other name.
+func rawKeyType(name string) string {
+	switch name {
+	case "RawKeyPress", "RawKeyRelease":
+		return name
+	}
+
+	return ""
+}
+
+var (
+	xinputEventPrefix  = []byte("EVENT")
+	xinputDetailPrefix = []byte("detail:")
+	xinputRawKey       = []byte("RawKey")
+)
+
 // parseXInputEvents parses both standard multi-line XI2 events and the
-// compact one-line form used by some xinput versions/wrappers.
+// compact one-line form used by some xinput versions/wrappers:
+//
+//	EVENT type 13 (RawKeyPress)      EVENT RawKeyPress detail: 37
+//	    detail: 37
+//
+// xinput test-xi2 --root also prints every mouse movement, so most lines
+// are skipped by a prefix check without allocating.
 func parseXInputEvents(r io.Reader, handle func(*EventData)) {
-	reCompact := regexp.MustCompile(`^EVENT\s+(RawKeyPress|RawKeyRelease)\s+detail:\s*(\d+)`)
-	reHeader := regexp.MustCompile(`^EVENT\s+type\s+\d+\s+\((RawKeyPress|RawKeyRelease)\)`)
-	reDetail := regexp.MustCompile(`^detail:\s*(\d+)`)
 	scanner := bufio.NewScanner(r)
 	currentType := ""
+
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if m := reCompact.FindStringSubmatch(line); m != nil {
-			if n, err := strconv.ParseUint(m[2], 10, 16); err == nil {
-				handle(&EventData{Type: m[1], Detail: uint16(n)})
-			}
+		line := bytes.TrimSpace(scanner.Bytes())
+
+		if bytes.HasPrefix(line, xinputEventPrefix) {
 			currentType = ""
-			continue
-		}
-		if m := reHeader.FindStringSubmatch(line); m != nil {
-			currentType = m[1]
-			continue
-		}
-		if currentType != "" {
-			if m := reDetail.FindStringSubmatch(line); m != nil {
-				if n, err := strconv.ParseUint(m[1], 10, 16); err == nil {
-					handle(&EventData{Type: currentType, Detail: uint16(n)})
-				}
-				currentType = ""
+
+			if !bytes.Contains(line, xinputRawKey) {
+				continue
 			}
+
+			fields := strings.Fields(string(line[len(xinputEventPrefix):]))
+			if len(fields) == 0 || line[len(xinputEventPrefix)] > ' ' {
+				continue
+			}
+
+			// Compact form: EVENT RawKeyPress detail: 37
+			if t := rawKeyType(fields[0]); t != "" {
+				if code, ok := parseXInputDetail(strings.Join(fields[1:], " ")); ok {
+					handle(&EventData{Type: t, Detail: code})
+				}
+
+				continue
+			}
+
+			// Header form: EVENT type 13 (RawKeyPress)
+			if len(fields) >= 3 && fields[0] == "type" {
+				name, _, _ := strings.Cut(strings.TrimPrefix(fields[2], "("), ")")
+				currentType = rawKeyType(name)
+			}
+
+			continue
+		}
+
+		if currentType != "" && bytes.HasPrefix(line, xinputDetailPrefix) {
+			if code, ok := parseXInputDetail(string(line)); ok {
+				handle(&EventData{Type: currentType, Detail: code})
+			}
+
+			currentType = ""
 		}
 	}
 }
 
 // xinputMode runs the X11 event loop using xinput test-xi2 --root.
-// Parses xinput output in a goroutine, delegates events to processEvent.
+// Parses xinput output and delegates events to processEvent.
 // Sets up signal handling for clean shutdown.
-//
-// xinput test-xi2 emits multi-line XI2 events; parseXInputEvents also
-// accepts the compact one-line format emitted by some versions/wrappers.
 func xinputMode() {
 	cmd := exec.Command("xinput", "test-xi2", "--root")
-	reader, writer := io.Pipe()
-	cmd.Stdout = writer
 
-	go func() {
-		parseXInputEvents(reader, processEvent)
-	}()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		log.Fatalf("Unable to run xinput: %v", err)
+	}
 
 	// Handle signals
 	sigCh := make(chan os.Signal, 1)
@@ -500,11 +519,14 @@ func xinputMode() {
 		os.Exit(0)
 	}()
 
-	err := cmd.Run()
-	_ = writer.Close()
-	_ = reader.Close()
+	if err := cmd.Start(); err != nil {
+		log.Fatalf("Unable to run xinput: %v (check that xinput is installed and DISPLAY/XAUTHORITY are available)", err)
+	}
 
-	if err != nil {
+	// Read until xinput closes stdout, then collect its exit status.
+	parseXInputEvents(stdout, processEvent)
+
+	if err := cmd.Wait(); err != nil {
 		log.Fatalf("Unable to run xinput: %v (check that xinput is installed and DISPLAY/XAUTHORITY are available)", err)
 	}
 }
@@ -645,6 +667,24 @@ func selectKeyboardDevices(devices []inputDevice, nameFilter string) []string {
 	return paths
 }
 
+// systemdQuote makes s safe as one ExecStart= argument: % and $ are doubled
+// so systemd does not expand them, and an argument with whitespace, quotes
+// or backslashes is put in double quotes (for example --device "AT Translated").
+func systemdQuote(s string) string {
+	s = strings.ReplaceAll(s, "%", "%%")
+	s = strings.ReplaceAll(s, "$", "$$")
+
+	if !strings.ContainsAny(s, " \t\n\"'\\;") {
+		return s
+	}
+
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
+
+	return `"` + s + `"`
+}
+
 // installService creates a systemd user service unit file.
 // Uses the current binary path and configuration to build ExecStart.
 // Writes to ~/.config/systemd/user/gnome-layout-switch.service.
@@ -698,6 +738,13 @@ func installService() {
 		args = append(args, "--debug")
 	}
 
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = systemdQuote(a)
+	}
+
+	execStart := strings.Join(quoted, " ")
+
 	unit := fmt.Sprintf(`[Unit]
 Description=GNOME Keyboard Layout Switcher (Ctrl+Shift)
 Documentation=https://github.com/sankam-nikolya/gnome-layout-switch
@@ -712,7 +759,7 @@ RestartSec=3
 
 [Install]
 WantedBy=graphical-session.target
-`, strings.Join(args, " "))
+`, execStart)
 
 	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
 		log.Fatal(err)
@@ -720,7 +767,7 @@ WantedBy=graphical-session.target
 
 	fmt.Printf("Service unit written to:\n  %s\n\n", unitPath)
 	fmt.Printf("Session detected: %s\n", map[bool]string{true: "Wayland", false: "X11"}[wayland])
-	fmt.Printf("ExecStart: %s\n\n", strings.Join(args, " "))
+	fmt.Printf("ExecStart: %s\n\n", execStart)
 	fmt.Println("Enable and start it with:")
 	fmt.Println("  systemctl --user daemon-reload")
 	fmt.Println("  systemctl --user enable --now " + appName + ".service")
@@ -733,6 +780,20 @@ WantedBy=graphical-session.target
 		fmt.Println("  sudo usermod -aG input $USER")
 		fmt.Println("  (then log out and back in)")
 	}
+}
+
+// parseKeySet parses comma-separated keycodes such as "37,105".
+// Empty and invalid entries are skipped.
+func parseKeySet(s string) map[uint16]struct{} {
+	set := make(map[uint16]struct{})
+
+	for k := range strings.SplitSeq(s, ",") {
+		if code, err := strconv.ParseUint(strings.TrimSpace(k), 10, 16); err == nil {
+			set[uint16(code)] = struct{}{}
+		}
+	}
+
+	return set
 }
 
 func printVersion() {
@@ -836,8 +897,6 @@ func main() {
 		return
 	}
 
-	initGdbusTemplates()
-
 	if *checkExt {
 		ok, detail := checkExtension()
 		if ok {
@@ -880,29 +939,6 @@ func main() {
 		cfg.Device = *deviceFilter
 	}
 
-	key1Codes := strings.Split(cfg.Key1, ",")
-	key2Codes := strings.Split(cfg.Key2, ",")
-	key1Set = make(map[uint16]struct{}, len(key1Codes))
-	key2Set = make(map[uint16]struct{}, len(key2Codes))
-
-	for _, k := range key1Codes {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			if keycode, err := strconv.ParseUint(k, 10, 16); err == nil {
-				key1Set[uint16(keycode)] = struct{}{}
-			}
-		}
-	}
-
-	for _, k := range key2Codes {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			if keycode, err := strconv.ParseUint(k, 10, 16); err == nil {
-				key2Set[uint16(keycode)] = struct{}{}
-			}
-		}
-	}
-
 	if *saveCfg {
 		if err := saveConfig(cfgFile); err != nil {
 			log.Fatal(err)
@@ -939,32 +975,15 @@ func main() {
 	if cfg.Input != "" {
 		if cfg.Key1 == "" || cfg.Key1 == x11Key1Default {
 			cfg.Key1 = linuxKey1Default
-			key1Set = make(map[uint16]struct{})
-
-			for k := range strings.SplitSeq(cfg.Key1, ",") {
-				k = strings.TrimSpace(k)
-				if k != "" {
-					if keycode, err := strconv.ParseUint(k, 10, 16); err == nil {
-						key1Set[uint16(keycode)] = struct{}{}
-					}
-				}
-			}
 		}
 
 		if cfg.Key2 == "" || cfg.Key2 == x11Key2Default {
 			cfg.Key2 = linuxKey2Default
-			key2Set = make(map[uint16]struct{})
-
-			for k := range strings.SplitSeq(cfg.Key2, ",") {
-				k = strings.TrimSpace(k)
-				if k != "" {
-					if keycode, err := strconv.ParseUint(k, 10, 16); err == nil {
-						key2Set[uint16(keycode)] = struct{}{}
-					}
-				}
-			}
 		}
 	}
+
+	key1Set = parseKeySet(cfg.Key1)
+	key2Set = parseKeySet(cfg.Key2)
 
 	if cfg.Debug {
 		if wayland {

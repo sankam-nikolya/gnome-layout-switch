@@ -326,3 +326,137 @@ func parseXInputEventsForTest(input string) []EventData {
 	parseXInputEvents(strings.NewReader(input), func(event *EventData) { got = append(got, *event) })
 	return got
 }
+
+// withChord sets Ctrl/Shift X11 keycodes, resets chord state and counts switches.
+func withChord(t *testing.T) *int {
+	t.Helper()
+
+	key1Set = parseKeySet("37,105")
+	key2Set = parseKeySet("50,62")
+	key1Pressed, key2Pressed, canSwitch = false, false, false
+
+	count := 0
+	prev := onSwitch
+	onSwitch = func() { count++ }
+
+	t.Cleanup(func() { onSwitch = prev })
+
+	return &count
+}
+
+func TestHandleKeyChord(t *testing.T) {
+	cases := []struct {
+		name string
+		keys []struct {
+			code uint16
+			down bool
+		}
+		wants int
+	}{
+		{"ctrl+shift released", []struct {
+			code uint16
+			down bool
+		}{{37, true}, {50, true}, {50, false}, {37, false}}, 1},
+		{"shift+ctrl, right ctrl", []struct {
+			code uint16
+			down bool
+		}{{62, true}, {105, true}, {105, false}, {62, false}}, 1},
+		{"ctrl+shift+T cancels", []struct {
+			code uint16
+			down bool
+		}{{37, true}, {50, true}, {28, true}, {28, false}, {50, false}, {37, false}}, 0},
+		{"ctrl alone", []struct {
+			code uint16
+			down bool
+		}{{37, true}, {37, false}}, 0},
+		{"key before chord", []struct {
+			code uint16
+			down bool
+		}{{30, true}, {37, true}, {50, true}, {50, false}, {37, false}, {30, false}}, 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			count := withChord(t)
+			for _, k := range tc.keys {
+				handleKey(k.code, k.down)
+			}
+
+			if *count != tc.wants {
+				t.Fatalf("switches = %d, want %d", *count, tc.wants)
+			}
+		})
+	}
+}
+
+func TestXInputParserFiresChord(t *testing.T) {
+	count := withChord(t)
+	input := `EVENT type 17 (RawMotion)
+    device: 2 (11)
+    detail: 0
+    valuators:
+EVENT type 13 (RawKeyPress)
+    device: 3 (3)
+    detail: 37
+EVENT type 13 (RawKeyPress)
+    detail: 50
+EVENT type 17 (RawMotion)
+    detail: 0
+EVENT type 14 (RawKeyRelease)
+    detail: 50
+EVENT RawKeyRelease detail: 37
+`
+	parseXInputEvents(strings.NewReader(input), processEvent)
+
+	if *count != 1 {
+		t.Fatalf("switches = %d, want 1", *count)
+	}
+}
+
+func TestXInputParserIgnoresNonKeyEvents(t *testing.T) {
+	input := "EVENT type 17 (RawMotion)\n    detail: 0\nEVENTX RawKeyPress detail: 1\nEVENT\ndetail: 5\n"
+	if got := parseXInputEventsForTest(input); len(got) != 0 {
+		t.Fatalf("got %+v, want no events", got)
+	}
+}
+
+func TestDecodeInputEvent(t *testing.T) {
+	var buf bytes.Buffer
+	want := InputEvent{Sec: 1, Usec: 2, Type: EvTypeKey, Code: 29, Value: EvValueKeyDown}
+	if err := binary.Write(&buf, binary.LittleEndian, want); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := decodeInputEvent(buf.Bytes()); got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestParseKeySet(t *testing.T) {
+	set := parseKeySet(" 37, 105,,x,70000")
+	if len(set) != 2 {
+		t.Fatalf("got %v, want {37,105}", set)
+	}
+
+	for _, k := range []uint16{37, 105} {
+		if _, ok := set[k]; !ok {
+			t.Fatalf("missing %d in %v", k, set)
+		}
+	}
+}
+
+func TestSystemdQuote(t *testing.T) {
+	cases := map[string]string{
+		"/home/u/.local/bin/gnome-layout-switch": "/home/u/.local/bin/gnome-layout-switch",
+		"AT Translated Set 2 keyboard":           `"AT Translated Set 2 keyboard"`,
+		`a"b`:                                    `"a\"b"`,
+		"50%":                                    "50%%",
+		"$HOME":                                  "$$HOME",
+	}
+
+	for in, want := range cases {
+		if got := systemdQuote(in); got != want {
+			t.Errorf("systemdQuote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

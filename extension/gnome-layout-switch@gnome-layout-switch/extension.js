@@ -38,9 +38,7 @@ class LayoutSwitchService {
     }
 
     get _sources() {
-        const sources = this._manager.inputSources;
-        return Object.keys(sources)
-            .map(k => sources[k])
+        return Object.values(this._manager.inputSources)
             .sort((a, b) => a.index - b.index);
     }
 
