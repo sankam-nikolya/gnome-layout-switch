@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+# Release, with GITHUB_TOKEN set (tags have no "v" here):
+#   git tag -a X.Y.Z -m X.Y.Z && git push origin X.Y.Z && goreleaser release --clean
+# Dry run, publishes nothing: goreleaser release --snapshot --clean
+version: 2
+
+project_name: gnome-layout-switch
+
+builds:
+  - binary: gnome-layout-switch
+    env:
+      - CGO_ENABLED=0
+    goos: [linux]
+    goarch: [amd64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.appVersion={{ .Version }}
+
+# install.sh takes the binary and the GNOME extension from its own directory.
+archives:
+  - formats: [tar.gz]
+    wrap_in_directory: true
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG.md
+      - config.example.json
+      - install.sh
+      - extension/**/*
+
+release:
+  github:
+    owner: sankam-nikolya
+    name: gnome-layout-switch
+  name_template: "{{ .Version }}"
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
