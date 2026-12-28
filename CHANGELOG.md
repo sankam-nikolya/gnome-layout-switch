@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.5.0
+- Wayland: all keyboards are read at the same time, and keyboards connected later are picked up without a restart.
+- Wayland: keyboards are found by the keys they can send, not by name. Microsoft keyboards are no longer skipped, and audio jacks and lid switches are no longer taken for keyboards.
+- The layout can be switched on the lock screen.
+- `install.sh --system` installs and enables the extension for the login screen, disables the greeter's own shortcut, and restarts the service on upgrade.
+- `install.sh --uninstall` restores the greeter shortcuts and removes the user from the `input` group also before the next login.
+- Ctrl with both Shift keys switches the layout once, not twice.
+- Invalid JSON or key codes in the configuration stop the daemon with an error.
+- Debug mode logs only the configured keys, so passwords do not get into the journal.
+- The user service stops after 5 failed starts in a minute. A hung GNOME Shell blocks the daemon for at most 2 seconds.
+- Go 1.27.5 is required (fixes GO-2026-7038).
+- Known limits: the login screen, lock screen and Wayland changes were tested only in simulation, not in a live session.
+
 ## 1.4.1
 - Fixed XInput2 event parsing for the standard multi-line output of `xinput test-xi2 --root`; Ctrl+Shift key events are now recognized on Ubuntu 22.04 / GNOME 42 / X11.
 - Install and enable the matching GNOME Shell extension before starting the daemon, avoiding the extension-registration race.

@@ -5,7 +5,7 @@ Thank you for your interest in contributing!
 ## Prerequisites
 
 - **Docker** (recommended) — build without installing Go
-- **Go 1.27+** (optional) — local development and testing
+- **Go 1.27.5+** (optional) — local development and testing
 - **golangci-lint** — code quality checks (install via `make install-lint`)
 
 ## Quick Start
@@ -48,7 +48,7 @@ make ci
 
 ## Testing
 
-No automated tests exist currently. When adding tests:
+When adding tests:
 
 - Place test files alongside the code they test (`*_test.go`)
 - Use table-driven tests for multiple cases

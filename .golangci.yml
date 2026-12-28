@@ -6,9 +6,11 @@ run:
 
 issues:
   max-issues-per-linter: 0
-  max-same-issues: 50
+  max-same-issues: 0
 
 linters:
+  # Only the linters listed here run.
+  default: none
   enable:
     # correctness
     - govet
@@ -17,6 +19,7 @@ linters:
     - errcheck
     - errorlint
     - nilerr
+    - nilnesserr
     - forcetypeassert
     - copyloopvar
     - durationcheck
@@ -54,11 +57,10 @@ linters:
     # logging
     - sloglint
     - loggercheck
-    # testing
+    # testing (no paralleltest: tests share the package-level chord state)
     - testifylint
     - thelper
     - usetesting
-    - paralleltest
     # modernization & meta
     - modernize
     - exptostd
@@ -66,38 +68,7 @@ linters:
     - usestdlibvars
     - exhaustive
     - nolintlint
-
-  disable:
-    - lll
-    - prealloc
-    - wrapcheck
-    - err113
-    - mnd
-    - iface
-    - nakedret
-    - noinlineerr
-    - gocognit
-    - cyclop
-    - depguard
-    - goheader
-    - importas
-    - funcorder
-    - godoclint
-    - varnamelen
-    - exhaustruct
-    - gochecknoglobals
-    - gochecknoinits
-    - unparam
-    - makezero
-    - testpackage
-    - embeddedstructfieldcheck
-    - iotamixing
-    - unqueryvet
-    - recvcheck
-    - mirror
-    - protogetter
-    - spancheck
-    - zerologlint
+    - gocheckcompilerdirectives
 
   exclusions:
     paths:
@@ -131,14 +102,11 @@ formatters:
   enable:
     - gofmt
     - gofumpt
-  disable:
-    - gci
-    - goimports
-    - golines
-    - swaggo
   settings:
     gofumpt:
-      extra-rules: true
+      extra:
+        group-params: true
+        clothe-returns: true
   exclusions:
     generated: lax
     paths:

@@ -18,26 +18,29 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // appVersion is a var, not a const, so the build can set it with
 // -ldflags "-X main.appVersion=...".
-var appVersion = "1.4.1"
+var appVersion = "1.5.0"
 
 const (
 	appName = "gnome-layout-switch"
@@ -55,6 +58,10 @@ const (
 	// Linux EV_KEY codes (input-event-codes.h) — required for /dev/input/eventX (Wayland).
 	linuxKey1Default = "29,97" // KEY_LEFTCTRL, KEY_RIGHTCTRL
 	linuxKey2Default = "42,54" // KEY_LEFTSHIFT, KEY_RIGHTSHIFT
+
+	// commandTimeout limits gdbus and gnome-extensions calls: the event loop
+	// waits for them, and gdbus alone would wait 25 s for a hung GNOME Shell.
+	commandTimeout = 2 * time.Second
 )
 
 // EventData represents a parsed xinput event from xinput test-xi2.
@@ -67,13 +74,13 @@ type EventData struct {
 
 // Config holds the application configuration.
 // Key1 and Key2 are comma-separated keycodes for the trigger combination.
-// Input is the /dev/input/eventX path (required on Wayland).
+// Input is the /dev/input/eventX path; empty on Wayland means all keyboards.
 // Debug enables verbose logging.
 // Device is an optional name filter for auto-detection.
 type Config struct {
 	Key1   string `json:"key1"`  // comma-separated keycodes
 	Key2   string `json:"key2"`  // comma-separated keycodes
-	Input  string `json:"input"` // /dev/input/eventX (required on Wayland)
+	Input  string `json:"input"` // /dev/input/eventX; empty = all keyboards
 	Debug  bool   `json:"debug"`
 	Device string `json:"device"` // optional friendly name filter for auto-detect
 }
@@ -86,6 +93,8 @@ var (
 	key1Pressed = false
 	key2Pressed = false
 	canSwitch   = false
+
+	extensionMissing = false
 )
 
 // defaultConfigPath returns the default configuration file path.
@@ -103,7 +112,7 @@ func defaultConfigPath() string {
 // loadConfig reads and parses the JSON configuration file at path.
 // Populates the global cfg variable. Returns error if file does not exist or JSON is invalid.
 func loadConfig(path string) error {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // the user chooses the config path
 	if err != nil {
 		return err
 	}
@@ -112,9 +121,9 @@ func loadConfig(path string) error {
 }
 
 // saveConfig writes the current configuration to path as indented JSON.
-// Creates parent directories if needed (0755). File permissions 0644.
+// Creates parent directories if needed (0750). File permissions 0600.
 func saveConfig(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
 
@@ -123,13 +132,29 @@ func saveConfig(path string) error {
 		return err
 	}
 
-	return os.WriteFile(path, data, 0o644)
+	return os.WriteFile(path, data, 0o600)
 }
 
-func dumpEvent(event *EventData) {
-	if cfg.Debug {
-		log.Printf("EVENT: %+v", event)
+// logKey logs a key event in debug mode. Only the configured keys are logged:
+// the log goes to the journal, which must not collect typed passwords.
+func logKey(code uint16, down bool) {
+	if !cfg.Debug {
+		return
 	}
+
+	_, isKey1 := key1Set[code]
+	_, isKey2 := key2Set[code]
+
+	if !isKey1 && !isKey2 {
+		return
+	}
+
+	state := "up"
+	if down {
+		state = "down"
+	}
+
+	log.Printf("Key %d %s", code, state)
 }
 
 // isWayland detects if the current session is Wayland.
@@ -150,8 +175,17 @@ func switchLayout() {
 	}
 
 	if tryExtensionNext() {
+		extensionMissing = false
 		return
 	}
+
+	// Log the hint once per outage: the greeter service keeps running after
+	// login, when there is no greeter Shell to answer.
+	if extensionMissing {
+		return
+	}
+
+	extensionMissing = true
 
 	log.Println("Unable to switch layout: extension not available." +
 		"\nInstall and enable the bundled extension:" +
@@ -182,7 +216,10 @@ func tryExtensionNext() bool {
 // callExtension calls one method of the bundled extension's D-Bus interface
 // through gdbus and returns the combined output.
 func callExtension(method string) ([]byte, error) {
-	cmd := exec.Command("gdbus", "call", "--session",
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "gdbus", "call", "--session", //nolint:gosec // arguments are constants
 		"--dest", extDest,
 		"--object-path", extObjectPath,
 		"--method", extIface+"."+method)
@@ -207,7 +244,10 @@ func checkExtension() (ok bool, detail string) {
 
 	dbusErr := fmt.Sprintf("%v: %s", err, strings.TrimSpace(string(out)))
 
-	info, infoErr := exec.Command("gnome-extensions", "info", extUUID).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+
+	info, infoErr := exec.CommandContext(ctx, "gnome-extensions", "info", extUUID).CombinedOutput()
 	if infoErr != nil {
 		return false, fmt.Sprintf("extension %s is not installed or the session bus is not available (gnome-extensions info failed: %v)\nD-Bus call failed: %s", extUUID, infoErr, dbusErr)
 	}
@@ -222,6 +262,8 @@ func checkExtension() (ok bool, detail string) {
 // the chord cancels the switch, so Ctrl+Shift+<key> shortcuts still work.
 // Both backends (xinput on X11, /dev/input on Wayland) feed this function.
 func handleKey(code uint16, down bool) {
+	logKey(code, down)
+
 	_, isKey1 := key1Set[code]
 	_, isKey2 := key2Set[code]
 
@@ -253,6 +295,9 @@ func handleKey(code uint16, down bool) {
 	}
 
 	if canSwitch && doSwitch {
+		// One switch per chord, also when both Shift keys are released in turn.
+		canSwitch = false
+
 		onSwitch()
 	}
 }
@@ -264,10 +309,8 @@ var onSwitch = switchLayout
 func processEvent(event *EventData) {
 	switch event.Type {
 	case "RawKeyPress":
-		dumpEvent(event)
 		handleKey(event.Detail, true)
 	case "RawKeyRelease":
-		dumpEvent(event)
 		handleKey(event.Detail, false)
 	}
 }
@@ -295,82 +338,194 @@ type InputEvent struct {
 	Value int32
 }
 
-// directEvent opens the first openable device from paths and reads events in a loop.
-// Sets up signal handling for clean shutdown (SIGINT, SIGTERM).
-// Parses InputEvent structs and delegates to processDirectEvent for key events.
-// Exits fatally if no device can be opened or on read errors (except EOF).
-func directEvent(paths []string) {
-	var (
-		file    *os.File
-		err     error
-		lastErr error
-	)
+// deviceEvent is one message from a device reader. A non-nil err means that
+// the device is gone and its reader has stopped.
+type deviceEvent struct {
+	path  string
+	event InputEvent
+	err   error
+}
 
-	for _, path := range paths {
-		var f *os.File
+// directEvent reads key events from every device that findPaths returns and
+// follows hotplug: findPaths is called again when /dev/input changes.
+// Waits when there is no keyboard yet; exits fatally when keyboards exist but
+// none can be opened for lack of permission.
+func directEvent(findPaths func() []string) {
+	exitOnSignal(nil)
 
-		f, err = os.Open(path)
-		if err == nil {
-			file = f
+	events := make(chan deviceEvent, 64)
+	changes := make(chan struct{}, 1)
+	opened := make(map[string]struct{})
 
-			if len(paths) > 1 {
-				log.Printf("Using input device: %s", path)
-			}
+	// Watch before the first scan, so no device is missed in between.
+	if err := watchInputDir("/dev/input", changes); err != nil {
+		log.Printf("Hotplug detection is off: %v", err)
+	}
 
-			break
+	if err := openDevices(findPaths(), opened, events); err != nil {
+		if errors.Is(err, fs.ErrPermission) && len(opened) == 0 {
+			log.Fatalf("Cannot open a keyboard device: %v\n"+
+				"Add user to 'input' group:\n"+
+				"  sudo usermod -aG input $USER\n"+
+				"Then log out and back in.", err)
 		}
 
-		lastErr = err
+		log.Printf("Cannot open input device: %v", err)
 	}
 
-	if file == nil {
-		log.Fatalf("Cannot open any of %v: %v\n"+
-			"Add user to 'input' group:\n"+
-			"  sudo usermod -aG input $USER\n"+
-			"Then log out and back in.", paths, lastErr)
+	if len(opened) == 0 {
+		log.Println("No keyboard device found. Waiting for one to be connected.")
 	}
 
-	defer file.Close()
+	// udev creates the node first and sets its permissions later, so the
+	// rescan runs once /dev/input has been quiet for a moment.
+	rescan := time.NewTimer(0)
+	rescan.Stop()
 
-	// Handle signals for clean shutdown
-	sigCh := make(chan os.Signal, 1)
+	for {
+		select {
+		case ev := <-events:
+			if ev.err != nil {
+				log.Printf("Input device closed: %s: %v", ev.path, ev.err)
+				delete(opened, ev.path)
+				// The release events of keys held on it never arrive.
+				resetChord()
+				rescan.Reset(rescanDelay)
 
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		log.Println("Shutting down...")
-		os.Exit(0)
-	}()
+				continue
+			}
+
+			processDirectEvent(ev.event)
+		case <-changes:
+			rescan.Reset(rescanDelay)
+		case <-rescan.C:
+			if err := openDevices(findPaths(), opened, events); err != nil {
+				log.Printf("Cannot open input device: %v", err)
+			}
+		}
+	}
+}
+
+const rescanDelay = 500 * time.Millisecond
+
+// openDevices starts a reader for each path that is not in opened yet and
+// returns the errors of the paths that could not be opened.
+func openDevices(paths []string, opened map[string]struct{}, events chan<- deviceEvent) error {
+	var errs []error
+
+	for _, path := range paths {
+		if _, ok := opened[path]; ok {
+			continue
+		}
+
+		file, err := os.Open(path) //nolint:gosec // an input device found in /proc or set by the user
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		opened[path] = struct{}{}
+
+		log.Printf("Using input device: %s", path)
+
+		go readDevice(path, file, events)
+	}
+
+	return errors.Join(errs...)
+}
+
+// readDevice sends the key events of one device until a read fails.
+func readDevice(path string, r io.ReadCloser, events chan<- deviceEvent) {
+	defer func() { _ = r.Close() }()
 
 	// One read() returns as many whole events as fit in the buffer; a single
 	// key press produces three (EV_MSC, EV_KEY, EV_SYN).
 	buf := make([]byte, inputEventSize*64)
 
 	for {
-		n, err := file.Read(buf)
+		n, err := r.Read(buf)
+
+		for off := 0; off+inputEventSize <= n; off += inputEventSize {
+			if event := decodeInputEvent(buf[off : off+inputEventSize]); event.Type == EvTypeKey {
+				events <- deviceEvent{path: path, event: event}
+			}
+		}
+
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				log.Println("Input device closed (EOF).")
+			events <- deviceEvent{path: path, err: err}
+			return
+		}
+	}
+}
+
+// watchInputDir signals changes when a device node appears in dir or its
+// permissions change. Signals are merged while one is pending.
+func watchInputDir(dir string, changes chan<- struct{}) error {
+	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
+	if err != nil {
+		return fmt.Errorf("inotify: %w", err)
+	}
+
+	// The descriptor is non-blocking, so reads wait in the Go poller.
+	watch := os.NewFile(uintptr(fd), "inotify")
+
+	if _, err := syscall.InotifyAddWatch(fd, dir, syscall.IN_CREATE|syscall.IN_ATTRIB); err != nil {
+		_ = watch.Close()
+		return fmt.Errorf("watch %s: %w", dir, err)
+	}
+
+	go func() {
+		defer func() { _ = watch.Close() }()
+
+		buf := make([]byte, 4096)
+
+		for {
+			if _, err := watch.Read(buf); err != nil {
+				log.Printf("Hotplug detection stopped: %v", err)
 				return
 			}
 
-			log.Fatal(err)
+			select {
+			case changes <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	return nil
+}
+
+// resetChord forgets all held keys.
+func resetChord() {
+	key1Pressed, key2Pressed, canSwitch = false, false, false
+}
+
+// exitOnSignal exits cleanly on SIGINT or SIGTERM, after cleanup if not nil.
+func exitOnSignal(cleanup func()) {
+	sigCh := make(chan os.Signal, 1)
+
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		<-sigCh
+		log.Println("Shutting down...")
+
+		if cleanup != nil {
+			cleanup()
 		}
 
-		for off := 0; off+inputEventSize <= n; off += inputEventSize {
-			processDirectEvent(decodeInputEvent(buf[off : off+inputEventSize]))
-		}
-	}
+		os.Exit(0)
+	}()
 }
 
 // decodeInputEvent decodes one little-endian struct input_event (24 bytes).
 func decodeInputEvent(b []byte) InputEvent {
 	return InputEvent{
-		Sec:   int64(binary.LittleEndian.Uint64(b[0:8])),
-		Usec:  int64(binary.LittleEndian.Uint64(b[8:16])),
+		Sec:   int64(binary.LittleEndian.Uint64(b[0:8])),  //nolint:gosec // same bits, signed in the kernel struct
+		Usec:  int64(binary.LittleEndian.Uint64(b[8:16])), //nolint:gosec // same bits, signed in the kernel struct
 		Type:  binary.LittleEndian.Uint16(b[16:18]),
 		Code:  binary.LittleEndian.Uint16(b[18:20]),
-		Value: int32(binary.LittleEndian.Uint32(b[20:24])),
+		Value: int32(binary.LittleEndian.Uint32(b[20:24])), //nolint:gosec // same bits, signed in the kernel struct
 	}
 }
 
@@ -381,18 +536,7 @@ func processDirectEvent(event InputEvent) {
 		return
 	}
 
-	down := event.Value == EvValueKeyDown
-
-	if cfg.Debug {
-		tp := "Up"
-		if down {
-			tp = "Down"
-		}
-
-		log.Printf("Key Code: %d %s", event.Code, tp)
-	}
-
-	handleKey(event.Code, down)
+	handleKey(event.Code, event.Value == EvValueKeyDown)
 }
 
 // parseXInputDetail parses "detail: 37" and returns the keycode.
@@ -451,32 +595,7 @@ func parseXInputEvents(r io.Reader, handle func(*EventData)) {
 		line := bytes.TrimSpace(scanner.Bytes())
 
 		if bytes.HasPrefix(line, xinputEventPrefix) {
-			currentType = ""
-
-			if !bytes.Contains(line, xinputRawKey) {
-				continue
-			}
-
-			fields := strings.Fields(string(line[len(xinputEventPrefix):]))
-			if len(fields) == 0 || line[len(xinputEventPrefix)] > ' ' {
-				continue
-			}
-
-			// Compact form: EVENT RawKeyPress detail: 37
-			if t := rawKeyType(fields[0]); t != "" {
-				if code, ok := parseXInputDetail(strings.Join(fields[1:], " ")); ok {
-					handle(&EventData{Type: t, Detail: code})
-				}
-
-				continue
-			}
-
-			// Header form: EVENT type 13 (RawKeyPress)
-			if len(fields) >= 3 && fields[0] == "type" {
-				name, _, _ := strings.Cut(strings.TrimPrefix(fields[2], "("), ")")
-				currentType = rawKeyType(name)
-			}
-
+			currentType = parseXInputHeader(line, handle)
 			continue
 		}
 
@@ -490,35 +609,54 @@ func parseXInputEvents(r io.Reader, handle func(*EventData)) {
 	}
 }
 
+// parseXInputHeader handles one EVENT line. A compact line is a whole event and
+// goes to handle; for a header line of a key event the event type is returned,
+// because the detail line follows.
+func parseXInputHeader(line []byte, handle func(*EventData)) string {
+	if !bytes.Contains(line, xinputRawKey) {
+		return ""
+	}
+
+	fields := strings.Fields(string(line[len(xinputEventPrefix):]))
+	if len(fields) == 0 || line[len(xinputEventPrefix)] > ' ' {
+		return ""
+	}
+
+	// Compact form: EVENT RawKeyPress detail: 37
+	if t := rawKeyType(fields[0]); t != "" {
+		if code, ok := parseXInputDetail(strings.Join(fields[1:], " ")); ok {
+			handle(&EventData{Type: t, Detail: code})
+		}
+
+		return ""
+	}
+
+	// Header form: EVENT type 13 (RawKeyPress)
+	if len(fields) >= 3 && fields[0] == "type" {
+		name, _, _ := strings.Cut(strings.TrimPrefix(fields[2], "("), ")")
+		return rawKeyType(name)
+	}
+
+	return ""
+}
+
 // xinputMode runs the X11 event loop using xinput test-xi2 --root.
 // Parses xinput output and delegates events to processEvent.
 // Sets up signal handling for clean shutdown.
 func xinputMode() {
-	cmd := exec.Command("xinput", "test-xi2", "--root")
+	cmd := exec.CommandContext(context.Background(), "xinput", "test-xi2", "--root")
+	cmd.Stderr = os.Stderr
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		log.Fatalf("Unable to run xinput: %v", err)
 	}
 
-	// Handle signals
-	sigCh := make(chan os.Signal, 1)
-
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		log.Println("Shutting down...")
-
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-
-		os.Exit(0)
-	}()
-
 	if err := cmd.Start(); err != nil {
 		log.Fatalf("Unable to run xinput: %v (check that xinput is installed and DISPLAY/XAUTHORITY are available)", err)
 	}
+
+	exitOnSignal(func() { _ = cmd.Process.Kill() })
 
 	// Read until xinput closes stdout, then collect its exit status.
 	parseXInputEvents(stdout, processEvent)
@@ -526,13 +664,46 @@ func xinputMode() {
 	if err := cmd.Wait(); err != nil {
 		log.Fatalf("Unable to run xinput: %v (check that xinput is installed and DISPLAY/XAUTHORITY are available)", err)
 	}
+
+	// Exit with an error, so systemd restarts the daemon.
+	log.Fatal("xinput exited unexpectedly")
 }
 
 // inputDevice describes one block of /proc/bus/input/devices.
 type inputDevice struct {
-	name     string // N: Name=...
-	handlers string // H: Handlers=...
-	ev       uint64 // B: EV= bitmask (hex), 0 if absent
+	name     string   // N: Name=...
+	handlers string   // H: Handlers=...
+	keys     []uint64 // B: KEY= bitmap, lowest key codes first
+}
+
+// hasAnyKey reports whether the device can send at least one key of set.
+func (d inputDevice) hasAnyKey(set map[uint16]struct{}) bool {
+	for code := range set {
+		word, bit := int(code)/64, code%64
+		if word < len(d.keys) && d.keys[word]&(1<<bit) != 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// parseKeyBitmap parses the value of a "B: KEY=" line: 64-bit hex words,
+// highest key codes first. Returns nil if a word is invalid.
+func parseKeyBitmap(s string) []uint64 {
+	fields := strings.Fields(s)
+	words := make([]uint64, len(fields))
+
+	for i, f := range fields {
+		v, err := strconv.ParseUint(f, 16, 64)
+		if err != nil {
+			return nil
+		}
+
+		words[len(fields)-1-i] = v
+	}
+
+	return words
 }
 
 // parseInputDevices parses /proc/bus/input/devices blocks into inputDevice values.
@@ -560,10 +731,8 @@ func parseInputDevices(r io.Reader) []inputDevice {
 			cur.name = strings.Trim(strings.TrimPrefix(line, "N: Name="), `"`)
 		case strings.HasPrefix(line, "H: Handlers="):
 			cur.handlers = strings.TrimPrefix(line, "H: Handlers=")
-		case strings.HasPrefix(line, "B: EV="):
-			if v, err := strconv.ParseUint(strings.TrimPrefix(line, "B: EV="), 16, 64); err == nil {
-				cur.ev = v
-			}
+		case strings.HasPrefix(line, "B: KEY="):
+			cur.keys = parseKeyBitmap(strings.TrimPrefix(line, "B: KEY="))
 		}
 	}
 
@@ -572,92 +741,39 @@ func parseInputDevices(r io.Reader) []inputDevice {
 	return devices
 }
 
-// nonKeyboardNameFragments are device name fragments that identify hardware
-// which is not a usable keyboard (buttons, mice, lid switches, hotkeys, ...).
-var nonKeyboardNameFragments = []string{
-	"power", "sleep", "mouse", "touchpad", "lid", "video",
-	"wmi", "hotkey", "audio", "mic", "headphone",
-}
-
-// findKeyboardEvents auto-detects keyboard /dev/input/eventX devices.
-// Parses /proc/bus/input/devices and returns candidate device paths in
-// preference order: real keyboards first (name contains "keyboard"), then
-// full keyboards (EV mask with EV_MSC bit, typical 0x120013/0x12001f),
-// then any remaining KEY-capable device.
-// Devices whose names match non-keyboard hardware are skipped.
-// Optional nameFilter (case-insensitive) restricts candidates by name.
+// findKeyboardEvents returns the /dev/input/eventX paths of all keyboards
+// listed in /proc/bus/input/devices.
+// Optional nameFilter (case-insensitive) restricts them by name.
 func findKeyboardEvents(nameFilter string) []string {
 	f, err := os.Open("/proc/bus/input/devices")
 	if err != nil {
+		log.Printf("Cannot list input devices: %v", err)
 		return nil
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	return selectKeyboardDevices(parseInputDevices(f), nameFilter)
 }
 
-// selectKeyboardDevices picks and ranks inputDevice values into device paths.
+// selectKeyboardDevices returns the paths of the devices that can send both
+// keys of the chord. This leaves out mice, buttons, lid switches and audio
+// jacks without guessing by device name.
 func selectKeyboardDevices(devices []inputDevice, nameFilter string) []string {
 	lowerFilter := strings.ToLower(nameFilter)
-	excluded := func(name string) bool {
-		n := strings.ToLower(name)
-		for _, bad := range nonKeyboardNameFragments {
-			if strings.Contains(n, bad) {
-				return true
-			}
-		}
 
-		return false
-	}
-
-	type candidate struct {
-		path string
-		name string
-		rank int // lower = better
-	}
-
-	var candidates []candidate
+	var paths []string
 
 	for _, d := range devices {
-		if !strings.Contains(d.handlers, "event") {
+		if !strings.Contains(strings.ToLower(d.name), lowerFilter) ||
+			!d.hasAnyKey(key1Set) || !d.hasAnyKey(key2Set) {
 			continue
-		}
-
-		if d.ev&1 == 0 { // no EV_KEY capability
-			continue
-		}
-
-		name := strings.ToLower(d.name)
-		if nameFilter != "" && !strings.Contains(name, lowerFilter) {
-			continue
-		}
-
-		if excluded(d.name) {
-			continue
-		}
-
-		rank := 2
-		if strings.Contains(name, "keyboard") {
-			rank = 0
-		} else if d.ev&0x10000 != 0 { // EV_MSC bit — typical full keyboards
-			rank = 1
 		}
 
 		for part := range strings.FieldsSeq(d.handlers) {
 			if strings.HasPrefix(part, "event") {
-				candidates = append(candidates, candidate{path: "/dev/input/" + part, name: d.name, rank: rank})
+				paths = append(paths, "/dev/input/"+part)
 				break
 			}
-		}
-	}
-
-	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].rank < candidates[j].rank })
-
-	var paths []string
-	for _, c := range candidates {
-		paths = append(paths, c.path)
-		if cfg.Debug {
-			log.Printf("Keyboard candidate: %s (%s)", c.path, c.name)
 		}
 	}
 
@@ -682,34 +798,9 @@ func systemdQuote(s string) string {
 	return `"` + s + `"`
 }
 
-// installService creates a systemd user service unit file.
-// Uses the current binary path and configuration to build ExecStart.
-// Writes to ~/.config/systemd/user/gnome-layout-switch.service.
-// Prints instructions for enabling and starting the service.
-//
-// On Wayland (or when an explicit --input is set) the unit includes
-// --auto-input / --input so the daemon reads /dev/input/event*.
-// On X11 the unit starts the binary with no input flags so it uses
-// xinput test-xi2 and does not require membership in the input group.
-func installService() {
-	exe, err := os.Executable()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	exe, _ = filepath.Abs(exe)
-
-	home, _ := os.UserHomeDir()
-
-	unitDir := filepath.Join(home, ".config", "systemd", "user")
-	if err := os.MkdirAll(unitDir, 0o755); err != nil {
-		log.Fatal(err)
-	}
-
-	unitPath := filepath.Join(unitDir, appName+".service")
-
+// serviceArgs builds the ExecStart command line from cfg.
+func serviceArgs(exe string, wayland bool) []string {
 	args := []string{exe}
-	wayland := isWayland()
 
 	if cfg.Input != "" {
 		args = append(args, "--input", cfg.Input)
@@ -735,6 +826,38 @@ func installService() {
 		args = append(args, "--debug")
 	}
 
+	return args
+}
+
+// installService creates a systemd user service unit file.
+// Uses the current binary path and configuration to build ExecStart.
+// Writes to ~/.config/systemd/user/gnome-layout-switch.service.
+// Prints instructions for enabling and starting the service.
+//
+// On Wayland (or when an explicit --input is set) the unit includes
+// --auto-input / --input so the daemon reads /dev/input/event*.
+// On X11 the unit starts the binary with no input flags so it uses
+// xinput test-xi2 and does not require membership in the input group.
+func installService() {
+	exe, err := os.Executable()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	exe, _ = filepath.Abs(exe)
+
+	home, _ := os.UserHomeDir()
+
+	unitDir := filepath.Join(home, ".config", "systemd", "user")
+	if err := os.MkdirAll(unitDir, 0o750); err != nil {
+		log.Fatal(err)
+	}
+
+	unitPath := filepath.Join(unitDir, appName+".service")
+
+	wayland := isWayland()
+	args := serviceArgs(exe, wayland)
+
 	quoted := make([]string, len(args))
 	for i, a := range args {
 		quoted[i] = systemdQuote(a)
@@ -747,18 +870,21 @@ Description=GNOME Keyboard Layout Switcher (Ctrl+Shift)
 Documentation=https://github.com/sankam-nikolya/gnome-layout-switch
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=%s
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=graphical-session.target
 `, execStart)
 
-	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+	if err := os.WriteFile(unitPath, []byte(unit), 0o600); err != nil {
 		log.Fatal(err)
 	}
 
@@ -771,6 +897,7 @@ WantedBy=graphical-session.target
 	fmt.Println()
 	fmt.Println("Check status:")
 	fmt.Println("  systemctl --user status " + appName + ".service")
+
 	if wayland {
 		fmt.Println()
 		fmt.Println("Important on Wayland:")
@@ -780,17 +907,62 @@ WantedBy=graphical-session.target
 }
 
 // parseKeySet parses comma-separated keycodes such as "37,105".
-// Empty and invalid entries are skipped.
-func parseKeySet(s string) map[uint16]struct{} {
+// Empty entries are skipped; an invalid entry or an empty set is an error.
+func parseKeySet(s string) (map[uint16]struct{}, error) {
 	set := make(map[uint16]struct{})
 
 	for k := range strings.SplitSeq(s, ",") {
-		if code, err := strconv.ParseUint(strings.TrimSpace(k), 10, 16); err == nil {
-			set[uint16(code)] = struct{}{}
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
 		}
+
+		code, err := strconv.ParseUint(k, 10, 16)
+		if err != nil {
+			return nil, fmt.Errorf("invalid key code %q: want a number from 0 to 65535", k)
+		}
+
+		set[uint16(code)] = struct{}{}
 	}
 
-	return set
+	if len(set) == 0 {
+		return nil, errors.New("no key codes")
+	}
+
+	return set, nil
+}
+
+// setKeys fills key1Set and key2Set from cfg. An empty value means the default.
+// Direct /dev/input reading uses Linux EV_KEY codes instead of X11 keycodes,
+// so there the X11 defaults are replaced with the Linux ones.
+func setKeys(direct bool) error {
+	if cfg.Key1 == "" {
+		cfg.Key1 = x11Key1Default
+	}
+
+	if cfg.Key2 == "" {
+		cfg.Key2 = x11Key2Default
+	}
+
+	if direct && cfg.Key1 == x11Key1Default {
+		cfg.Key1 = linuxKey1Default
+	}
+
+	if direct && cfg.Key2 == x11Key2Default {
+		cfg.Key2 = linuxKey2Default
+	}
+
+	var err error
+
+	if key1Set, err = parseKeySet(cfg.Key1); err != nil {
+		return fmt.Errorf("key1: %w", err)
+	}
+
+	if key2Set, err = parseKeySet(cfg.Key2); err != nil {
+		return fmt.Errorf("key2: %w", err)
+	}
+
+	return nil
 }
 
 func printVersion() {
@@ -818,11 +990,12 @@ OPTIONS:
   -key2 string           Second key codes, comma-separated
                          X11 default: "50,62" (Shift); Wayland: "42,54"
   -input string          Path to /dev/input/eventX
-                         Required on Wayland (or use -auto-input)
-  -auto-input            Auto-detect keyboard event device
+                         (default on Wayland: all keyboards)
+  -auto-input            Read all keyboards from /dev/input, also on X11
   -device string         Name filter for -auto-input
                          (e.g. "AT Translated", "Logitech")
-  -debug                 Enable verbose logging
+  -debug                 Enable verbose logging (only the configured
+                         keys are logged)
 
   -config string         Path to config.json
                          (default: ~/.config/%s/config.json)
@@ -842,8 +1015,9 @@ EXAMPLES:
   # Check extension status
   %s -check
 
-  # Custom keys + save config
-  %s -key1 37,105 -key2 64 -auto-input -save-config
+  # Custom keys (Ctrl+Alt) + save config
+  %s -key1 37,105 -key2 64,108 -save-config   # X11 codes
+  %s -key1 29,97 -key2 56,100 -save-config    # Wayland codes
 
   # Install as user service
   %s -install-service
@@ -862,162 +1036,156 @@ EXTENSION (required for layout switching):
   (install.sh installs and enables it automatically)
 
 `, appName, appVersion, appName, appName,
-		appName, appName, appName, appName, appName, appName, appName, extUUID)
+		appName, appName, appName, appName, appName, appName, appName, appName, extUUID)
+}
+
+// options holds the command-line flags.
+type options struct {
+	showVersion bool
+	check       bool
+	saveConfig  bool
+	install     bool
+	autoInput   bool
+	debug       bool
+	configPath  string
+	device      string
+	key1        string
+	key2        string
+	input       string
+}
+
+func parseFlags() options {
+	var o options
+
+	flag.Usage = printHelp
+
+	flag.BoolVar(&o.showVersion, "version", false, "Show version")
+	flag.BoolVar(&o.check, "check", false, "Check extension availability and exit")
+	flag.StringVar(&o.configPath, "config", "", "Path to config.json (default: ~/.config/"+appName+"/config.json)")
+	flag.BoolVar(&o.saveConfig, "save-config", false, "Save current flags to config file and exit")
+	flag.BoolVar(&o.install, "install-service", false, "Install systemd user service and exit")
+	flag.BoolVar(&o.autoInput, "auto-input", false, "Read all keyboards from /dev/input (default on Wayland)")
+	flag.StringVar(&o.device, "device", "", "Name filter for --auto-input (e.g. 'AT Translated')")
+	flag.StringVar(&o.key1, "key1", "", "First key codes, comma-separated (default: 37,105 [Ctrl])")
+	flag.StringVar(&o.key2, "key2", "", "Second key codes, comma-separated (default: 50,62 [Shift])")
+	flag.StringVar(&o.input, "input", "", "Direct input device (/dev/input/eventX); default on Wayland: all keyboards")
+	flag.BoolVar(&o.debug, "debug", false, "Enable debug logging")
+	flag.Parse()
+
+	return o
+}
+
+// configure fills cfg from the defaults, the config file and the flags, in
+// that order, and returns the config file path.
+func configure(o options) (string, error) {
+	cfg = Config{Key1: x11Key1Default, Key2: x11Key2Default}
+
+	path := o.configPath
+	if path == "" {
+		path = defaultConfigPath()
+	}
+
+	// Only a missing file is fine, and only if the user did not ask for it.
+	err := loadConfig(path)
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || (o.configPath != "" && !o.saveConfig)) {
+		return "", fmt.Errorf("cannot load config %s: %w", path, err)
+	}
+
+	cfg.Key1 = cmp.Or(o.key1, cfg.Key1)
+	cfg.Key2 = cmp.Or(o.key2, cfg.Key2)
+	cfg.Input = cmp.Or(o.input, cfg.Input)
+	cfg.Device = cmp.Or(o.device, cfg.Device)
+	cfg.Debug = cfg.Debug || o.debug
+
+	if err == nil && cfg.Debug {
+		log.Printf("Loaded config from %s", path)
+	}
+
+	return path, nil
+}
+
+// runDaemon listens for the chord until the process is stopped.
+func runDaemon(autoInput bool) {
+	wayland := isWayland()
+	direct := cfg.Input != "" || wayland || autoInput
+
+	if err := setKeys(direct); err != nil {
+		log.Fatal(err)
+	}
+
+	if cfg.Debug {
+		session := "X11"
+		if wayland {
+			session = "Wayland"
+		}
+
+		log.Printf("Session: %s", session)
+		log.Printf("Key1=%s  Key2=%s  Input=%s", cfg.Key1, cfg.Key2, cfg.Input)
+	}
+
+	// The daemon starts anyway: the extension may be enabled later.
+	if ok, detail := checkExtension(); !ok {
+		log.Printf("WARNING: primary layout backend unavailable: %s", detail)
+	} else if cfg.Debug {
+		log.Printf("Backend: %s", detail)
+	}
+
+	if !direct {
+		xinputMode()
+		return
+	}
+
+	directEvent(func() []string {
+		if cfg.Input != "" {
+			return []string{cfg.Input}
+		}
+
+		return findKeyboardEvents(cfg.Device)
+	})
 }
 
 func main() {
-	flag.Usage = printHelp
+	opts := parseFlags()
 
-	var (
-		showVersion  = flag.Bool("version", false, "Show version")
-		checkExt     = flag.Bool("check", false, "Check extension availability and exit")
-		configPath   = flag.String("config", "", "Path to config.json (default: ~/.config/"+appName+"/config.json)")
-		saveCfg      = flag.Bool("save-config", false, "Save current flags to config file and exit")
-		installSvc   = flag.Bool("install-service", false, "Install systemd user service and exit")
-		autoDetect   = flag.Bool("auto-input", false, "Auto-detect keyboard event device (Wayland)")
-		deviceFilter = flag.String("device", "", "Name filter for --auto-input (e.g. 'AT Translated')")
-	)
-
-	cfg.Key1 = x11Key1Default
-	cfg.Key2 = x11Key2Default
-	cfg.Debug = false
-
-	flagKey1 := flag.String("key1", "", "First key codes, comma-separated (default: 37,105 [Ctrl])")
-	flagKey2 := flag.String("key2", "", "Second key codes, comma-separated (default: 50,62 [Shift])")
-	flagInput := flag.String("input", "", "Direct input device (/dev/input/eventX) — required on Wayland")
-	flagDebug := flag.Bool("debug", false, "Enable debug logging")
-
-	flag.Parse()
-
-	if *showVersion {
+	if opts.showVersion {
 		printVersion()
 		return
 	}
 
-	if *checkExt {
+	if opts.check {
 		ok, detail := checkExtension()
-		if ok {
-			fmt.Printf("PASS: %s\n", detail)
-			os.Exit(0)
+		if !ok {
+			fmt.Printf("FAIL: %s\n", detail)
+			os.Exit(1)
 		}
 
-		fmt.Printf("FAIL: %s\n", detail)
-		os.Exit(1)
-	}
-
-	cfgFile := *configPath
-	if cfgFile == "" {
-		cfgFile = defaultConfigPath()
-	}
-
-	if err := loadConfig(cfgFile); err == nil {
-		if cfg.Debug {
-			log.Printf("Loaded config from %s", cfgFile)
-		}
-	}
-
-	if *flagKey1 != "" {
-		cfg.Key1 = *flagKey1
-	}
-
-	if *flagKey2 != "" {
-		cfg.Key2 = *flagKey2
-	}
-
-	if *flagInput != "" {
-		cfg.Input = *flagInput
-	}
-
-	if *flagDebug {
-		cfg.Debug = true
-	}
-
-	if *deviceFilter != "" {
-		cfg.Device = *deviceFilter
-	}
-
-	if *saveCfg {
-		if err := saveConfig(cfgFile); err != nil {
-			log.Fatal(err)
-		}
-
-		fmt.Printf("Config saved to %s\n", cfgFile)
+		fmt.Printf("PASS: %s\n", detail)
 
 		return
 	}
 
-	if *installSvc {
+	path, err := configure(opts)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if !opts.saveConfig && !opts.install {
+		runDaemon(opts.autoInput)
+		return
+	}
+
+	if err := setKeys(false); err != nil {
+		log.Fatal(err)
+	}
+
+	if !opts.saveConfig {
 		installService()
 		return
 	}
 
-	wayland := isWayland()
-
-	var inputPaths []string
-	if cfg.Input != "" {
-		inputPaths = []string{cfg.Input}
-	} else if wayland || *autoDetect {
-		inputPaths = findKeyboardEvents(cfg.Device)
-		if len(inputPaths) > 0 && (cfg.Debug || *autoDetect) {
-			log.Printf("Auto-detected keyboard(s): %s", strings.Join(inputPaths, ", "))
-		}
-		// Set before the X11→Linux keycode remapping below.
-		if cfg.Input == "" && len(inputPaths) > 0 {
-			cfg.Input = inputPaths[0]
-		}
+	if err := saveConfig(path); err != nil {
+		log.Fatal(err)
 	}
 
-	// Direct /dev/input (Wayland) uses Linux EV_KEY codes, not X11 keycodes.
-	// If the user still has the X11 defaults (or empty), switch to Linux defaults.
-	if cfg.Input != "" {
-		if cfg.Key1 == "" || cfg.Key1 == x11Key1Default {
-			cfg.Key1 = linuxKey1Default
-		}
-
-		if cfg.Key2 == "" || cfg.Key2 == x11Key2Default {
-			cfg.Key2 = linuxKey2Default
-		}
-	}
-
-	key1Set = parseKeySet(cfg.Key1)
-	key2Set = parseKeySet(cfg.Key2)
-
-	if cfg.Debug {
-		if wayland {
-			log.Println("Session: Wayland")
-		} else {
-			log.Println("Session: X11")
-		}
-
-		log.Printf("Key1=%s  Key2=%s  Input=%s", cfg.Key1, cfg.Key2, cfg.Input)
-	}
-
-	// Soft diagnostics for the primary backend (own extension).
-	if ok, detail := checkExtension(); ok {
-		if cfg.Debug {
-			log.Printf("Backend: %s", detail)
-		}
-	} else {
-		log.Printf("WARNING: primary layout backend unavailable: %s", detail)
-	}
-
-	if len(inputPaths) > 0 {
-		directEvent(inputPaths)
-		return
-	}
-
-	if wayland {
-		log.Fatal("On Wayland you must specify a keyboard device.\n\n" +
-			"Options:\n" +
-			"  1. Manual:  --input /dev/input/eventX\n" +
-			"  2. Auto:    --auto-input\n" +
-			"  3. Filter:  --auto-input --device \"AT Translated\"\n\n" +
-			"Find devices:\n" +
-			"  cat /proc/bus/input/devices | grep -A 10 -i keyboard\n" +
-			"  libinput list-devices\n\n" +
-			"Add user to input group:\n" +
-			"  sudo usermod -aG input $USER && loginctl terminate-user $USER")
-	}
-
-	xinputMode()
+	fmt.Printf("Config saved to %s\n", path)
 }

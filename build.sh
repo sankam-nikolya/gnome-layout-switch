@@ -86,7 +86,7 @@ do_build() {
     info "Building static binary with Docker (golang:1.27-alpine). Tests skipped (use --test)..."
   fi
 
-  docker build --no-cache "${build_args[@]}" -t "$IMAGE_NAME" -f Dockerfile .
+  docker build --pull --no-cache "${build_args[@]}" -t "$IMAGE_NAME" -f Dockerfile .
 
   info "Extracting binary..."
   # Use --entrypoint cat to avoid depending on CMD in image

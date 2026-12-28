@@ -8,6 +8,9 @@
 //   Previous()   -> u   switch to previous layout, return new index
 //   GetCurrent() -> u   return current layout index
 //
+// session-modes includes unlock-dialog and gdm: the layout must also be
+// switchable while a password is typed.
+//
 // Example:
 //   gdbus call --session --dest org.gnome.Shell \
 //     --object-path /org/gnome/Shell/Extensions/GnomeLayoutSwitch \

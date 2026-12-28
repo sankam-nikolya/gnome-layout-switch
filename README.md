@@ -1,6 +1,6 @@
 # gnome-layout-switch
 
-[![Go Version](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.27.5+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/sankam-nikolya/gnome-layout-switch/ci.yml?branch=main&logo=github)](https://github.com/sankam-nikolya/gnome-layout-switch/actions)
 [![Go Report Card](https://goreportcard.com/badge/github.com/sankam-nikolya/gnome-layout-switch)](https://goreportcard.com/report/github.com/sankam-nikolya/gnome-layout-switch)
@@ -8,16 +8,16 @@
 
 **gnome-layout-switch** — A lightweight daemon for switching keyboard layout in GNOME using the **Ctrl + Shift** combination.
 
-Supports **X11** and **GNOME Wayland**, including the target Ubuntu 22.04 / 24.04 / 26.04 (64-bit) configuration. On Wayland, it reads Linux input events from `/dev/input/eventX` (requires `input` group membership). On X11 (including Ubuntu 22.04 / GNOME 42), it uses `xinput test-xi2 --root` and parses the standard multi-line XI2 event format.
+Supports **X11** and **GNOME Wayland**, including the target Ubuntu 22.04 / 24.04 / 26.04 (64-bit) configuration. On Wayland, it reads Linux input events from `/dev/input/eventX` from all connected keyboards, including ones connected later (requires `input` group membership). On X11 (including Ubuntu 22.04 / GNOME 42), it uses `xinput test-xi2 --root` and parses the standard multi-line XI2 event format.
 
 **Primary backend (version 1.3+):** Own GNOME Shell Extension (`gnome-layout-switch@gnome-layout-switch`) exporting D-Bus methods `Next()`, `Previous()`, `GetCurrent()`. The Go daemon calls `Next()` via the session bus. The extension is installed and enabled by `install.sh`.
 
-**Important:** `input` group membership gives the process access to low-level keyboard events and other input devices. Use only for trusted local software.
+**Important:** `input` group membership applies to your whole account. Every program that you run can then read all key presses, including passwords. X11 does not need it. If you no longer use Wayland mode, leave the group: `sudo gpasswd -d $USER input`.
 
 Single static Go binary, installation via one script (`install.sh`), systemd user or system service (the latter also runs on the GDM login screen).
 
 ```
-gnome-layout-switch 1.4.1 — GNOME keyboard layout switcher (Ctrl+Shift)
+gnome-layout-switch 1.5.0 — GNOME keyboard layout switcher (Ctrl+Shift)
 ```
 
 ## Overview
@@ -56,7 +56,7 @@ The daemon converts X11 defaults to Linux codes automatically when running in di
 
 - Linux with GNOME (X11 or Wayland session)
 - Docker (for building without Go toolchain)
-- Or Go 1.27+ (for local build)
+- Or Go 1.27.5+ (for local build)
 
 ### Minimal Steps
 
@@ -105,7 +105,7 @@ sudo -k true 2>/dev/null || true
 
 Installs the binary to `/usr/local/bin` and:
 
-1. A systemd **system** service running as the greeter user (`gdm` on Ubuntu), so layout switching works on the **login screen**.
+1. A systemd **system** service running as the greeter user (`gdm` on Ubuntu), so layout switching works on the **login screen**. The installer also copies the extension to `/usr/share/gnome-shell/extensions`, enables it for the greeter user and disables the greeter's own shortcut. Reboot to load the extension. GDM 49+ can run the login screen as a temporary user; switching does not work there in that case.
 2. A systemd **user** service for the current session, so switching also works **after login** (same as plain `./install.sh`).
 
 #### X11 Greeter
@@ -193,11 +193,11 @@ Default path: `~/.config/gnome-layout-switch/config.json` (uses `XDG_CONFIG_HOME
 |----------|------|---------|-------------|
 | `key1` | string | `"37,105"` | First key codes, comma-separated (X11: Ctrl; Wayland auto: `29,97`) |
 | `key2` | string | `"50,62"` | Second key codes, comma-separated (X11: Shift; Wayland auto: `42,54`) |
-| `input` | string | `""` | Path to `/dev/input/eventX` (required on Wayland, or use `-auto-input`) |
-| `debug` | boolean | `false` | Enable verbose logging |
+| `input` | string | `""` | Path to `/dev/input/eventX` (empty on Wayland: all keyboards) |
+| `debug` | boolean | `false` | Enable verbose logging (only the configured keys are logged) |
 | `device` | string | `""` | Name filter for auto-detection (e.g., `"AT Translated"`, `"Logitech"`) |
 
-Flags always override the config file.
+Flags always override the config file. The daemon exits with an error if the file is not valid JSON or a key code is not a number.
 
 ### Example
 
@@ -256,7 +256,11 @@ On 64-bit Ubuntu, each kernel `input_event` record is 24 bytes (`timeval` uses t
 ### Custom Keys + Save Config
 
 ```bash
-./gnome-layout-switch -key1 37,105 -key2 64 -auto-input -save-config
+# Ctrl+Alt, X11 codes
+./gnome-layout-switch -key1 37,105 -key2 64,108 -save-config
+
+# Ctrl+Alt, Wayland codes
+./gnome-layout-switch -key1 29,97 -key2 56,100 -save-config
 ```
 
 ### Command-Line Options
@@ -268,10 +272,10 @@ On 64-bit Ubuntu, each kernel `input_event` record is 24 bytes (`timeval` uses t
 | `-check` | Check extension availability and exit |
 | `-key1 string` | First key codes, comma-separated |
 | `-key2 string` | Second key codes, comma-separated |
-| `-input string` | Path to `/dev/input/eventX` (required on Wayland) |
-| `-auto-input` | Auto-detect keyboard event device |
+| `-input string` | Path to `/dev/input/eventX` (default on Wayland: all keyboards) |
+| `-auto-input` | Read all keyboards from `/dev/input`, also on X11 |
 | `-device string` | Name filter for `-auto-input` (e.g., `"AT Translated"`) |
-| `-debug` | Enable verbose logging |
+| `-debug` | Enable verbose logging (only the configured keys are logged) |
 | `-config string` | Path to config.json |
 | `-save-config` | Save current flags to config file and exit |
 | `-install-service` | Install systemd user service and exit |
@@ -310,7 +314,7 @@ libinput list-devices
 ```
 
 Look for:
-- `Auto-detected keyboard(s): /dev/input/eventX`
+- `Using input device: /dev/input/eventX` for each keyboard
 - `Backend: extension OK (GetCurrent → N)`
 - Daemon stays running (press Ctrl+Shift to test)
 
@@ -348,7 +352,7 @@ Look for:
 - GNOME system shortcut still active
 
 **Diagnosis**:
-1. Run with `-debug` and press Ctrl+Shift. Check logs for key events.
+1. Run with `-debug` and press Ctrl+Shift. Check logs for `Key N down` / `Key N up`. Only the configured keys are logged.
 2. Verify keycodes: `xev` (X11) or `libinput debug-events` (Wayland).
 3. Check GNOME shortcuts: `gsettings get org.gnome.desktop.wm.keybindings switch-input-source`
 

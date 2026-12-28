@@ -11,6 +11,11 @@
     "50",
     "51"
   ],
+  "session-modes": [
+    "user",
+    "unlock-dialog",
+    "gdm"
+  ],
   "url": "https://github.com/sankam-nikolya/gnome-layout-switch",
   "version": 1
 }

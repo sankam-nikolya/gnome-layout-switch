@@ -25,4 +25,4 @@ ci: lint build
 
 # Install golangci-lint if not present
 install-lint:
-	go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
+	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest

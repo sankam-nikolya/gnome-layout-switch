@@ -71,6 +71,12 @@ sudo_run() {
   fi
 }
 
+# in_input_group USER: checks the group database. "id -nG" without a user shows
+# only the groups of this process, which change after the next login.
+in_input_group() {
+  grep -qw "input" <<<"$(id -nG "$1" 2>/dev/null)"
+}
+
 print_help() {
   cat <<EOF
 ${APP} installer/uninstaller — install, configure, and start the layout-switch daemon.
@@ -173,7 +179,7 @@ is_gnome() {
   if grep -qi "gnome" <<<"$d"; then
     return 0
   fi
-  if gsettings list-schemas 2>/dev/null | grep -qx "org.gnome.desktop.wm.keybindings"; then
+  if grep -qx "org.gnome.desktop.wm.keybindings" <<<"$(gsettings list-schemas 2>/dev/null)"; then
     return 0
   fi
   return 1
@@ -271,10 +277,10 @@ install_binary() {
 user_service_exec() {
   local exe="${1:-$BIN}"
   if [[ "$SESSION" == "wayland" ]]; then
-    echo "$exe --auto-input"
+    echo "\"$exe\" --auto-input"
   else
     # X11 or unknown: do not force --auto-input (avoids permission denied)
-    echo "$exe"
+    echo "\"$exe\""
   fi
 }
 
@@ -289,12 +295,15 @@ Description=GNOME Keyboard Layout Switcher (Ctrl+Shift)
 Documentation=https://github.com/sankam-nikolya/gnome-layout-switch
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=$exe_line
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=graphical-session.target
@@ -345,6 +354,7 @@ install_service() {
     || warn "systemctl --user enable failed."
   # Restart, rather than start, so an already-running 1.3.x daemon is replaced
   # with the newly installed binary and updated X11 event parser.
+  systemctl --user reset-failed "$SERVICE" >/dev/null 2>&1 || true
   systemctl --user restart "$SERVICE" >/dev/null 2>&1 || true
   sleep 1
   case "$(systemctl --user is-active "$SERVICE" 2>/dev/null)" in
@@ -362,14 +372,21 @@ install_service() {
 
 # --- input group (Wayland only) ---------------------------------------------
 
+# Set to 1 when ensure_input_group really added the user.
+USER_INPUT_ADDED=0
+
 ensure_input_group() {
   step "Checking 'input' group membership"
-  if id -nG | tr ' ' '\n' | grep -qx "input"; then
+  if grep -qw "input" <<<"$(id -nG)"; then
     INPUT_ACTIVE=1
     info "User already in 'input' group."
     return 0
   fi
   INPUT_ACTIVE=0
+  if in_input_group "$USER"; then
+    warn "User is in the 'input' group, but this session started before that. Log out and back in."
+    return 0
+  fi
   if [[ "$DRY" -eq 1 ]]; then
     info "Plan: sudo usermod -aG input $USER (required on Wayland)"
     warn "Group applies only after log out and back in."
@@ -382,6 +399,7 @@ ensure_input_group() {
     return 1
   fi
   if sudo_run usermod -aG input "$USER"; then
+    USER_INPUT_ADDED=1
     info "Added to 'input' group."
     warn "Takes effect only after log out and back in."
     warn "Daemon may fail to read keyboard device until then."
@@ -395,7 +413,7 @@ GDM_INPUT_ADDED=0
 
 add_user_to_group() {
   local u="$1"
-  if id -nG "$u" | tr ' ' '\n' | grep -qx "input"; then
+  if in_input_group "$u"; then
     info "User '$u' already in 'input' group."
     return 0
   fi
@@ -475,7 +493,7 @@ write_user_state() {
   # A reinstall finds the user already in 'input'; keep the flag from the
   # first install so --uninstall still removes the group it added.
   local input_added=0
-  if [[ "$INPUT_ACTIVE" -eq 0 ]] || { [[ -f "$st" ]] && grep -q '^INPUT_USER_ADDED=1$' "$st"; }; then
+  if [[ "$USER_INPUT_ADDED" -eq 1 ]] || { [[ -f "$st" ]] && grep -q '^INPUT_USER_ADDED=1$' "$st"; }; then
     input_added=1
   fi
   mkdir -p "$CONF_DIR"
@@ -531,51 +549,143 @@ write_system_state() {
   info "Install state written to $st (used by --uninstall)"
 }
 
-disable_greeter_shortcuts() {
-  # Best-effort: disables the language-switch shortcut inside the greeter
-  # session by talking to the greeter's DBus (only possible while the login
-  # screen is running). Backs up previous values for --uninstall.
-  local uid="$1"
-  local bus="/run/user/$uid/bus"
-  local backup="$SYS_STATE_DIR/gdm-shortcuts.backup"
-  local envs=(XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=$bus)
-  if [[ "$GREETER_TYPE" == "x11" ]]; then
-    envs+=(DISPLAY=$GREETER_DISPLAY XAUTHORITY=$GREETER_XAUTH XDG_SESSION_TYPE=x11)
-  else
-    envs+=(XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-0)
+# greeter_gsettings ARGS: runs gsettings on the greeter user's settings, through
+# its session bus if the login screen is up, else through a temporary bus.
+greeter_gsettings() {
+  local bus
+  bus="/run/user/$(greeter_uid)/bus"
+  local -a s=(sudo) envs=()
+  if [[ ! -t 0 ]]; then s=(sudo -n); fi
+  # The greeter reads its settings through this dconf profile.
+  if [[ -f /etc/dconf/profile/gdm || -f /usr/share/dconf/profile/gdm ]]; then
+    envs+=(DCONF_PROFILE=gdm)
   fi
-  if [[ ! -S "$bus" ]]; then
-    warn "Greeter session not running. Cannot disable shortcut."
-    warn "Run at boot:"
-    warn "  sudo -u $GREETER_USER ${envs[*]} gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"[]\""
-    return 0
+  # /run/user/UID is closed to other users, so test the socket as root.
+  if "${s[@]}" test -S "$bus"; then
+    envs+=("XDG_RUNTIME_DIR=${bus%/bus}" "DBUS_SESSION_BUS_ADDRESS=unix:path=$bus")
+    "${s[@]}" -H -u "$GREETER_USER" env "${envs[@]}" gsettings "$@"
+  else
+    "${s[@]}" -H -u "$GREETER_USER" env "${envs[@]}" dbus-run-session -- gsettings "$@"
+  fi
+}
+
+# ext_list_add LIST / ext_list_remove LIST: print the GVariant string list with
+# the extension added or removed.
+ext_list_add() {
+  case "$1" in
+    *"'$EXT_UUID'"*) echo "$1" ;;
+    "@as []"|"[]"|"") echo "['$EXT_UUID']" ;;
+    *) echo "${1%]}, '$EXT_UUID']" ;;
+  esac
+}
+
+ext_list_remove() {
+  sed -e "s/'$EXT_UUID', //" -e "s/, '$EXT_UUID'//" -e "s/^\['$EXT_UUID'\]\$/@as []/" <<<"$1"
+}
+
+# The user's extension directory is not visible to the greeter, so it gets a
+# system-wide copy, enabled only in the greeter's own settings.
+install_greeter_extension() {
+  step "Installing the GNOME Shell extension for the login screen"
+  local src major
+  if ! src="$(resolve_extension_src)"; then
+    warn "Extension sources not found under ${ROOT}/extension/ — skip"
+    return 1
+  fi
+  major="$(detect_gnome_shell_major || true)"
+  if [[ -n "$major" && "$major" -ge 49 ]]; then
+    warn "GDM 49+ can run the login screen as a temporary user instead of '$GREETER_USER'."
+    warn "In that case layout switching does not work on the login screen."
   fi
   if [[ "$DRY" -eq 1 ]]; then
-    info "Plan: disable greeter switch-input-source via $bus"
+    info "Plan: sudo copy $src to $SYS_EXT_DST and enable it for $GREETER_USER"
+    return 0
+  fi
+  sudo_run rm -rf "$SYS_EXT_DST" || return 1
+  sudo_run mkdir -p "$SYS_EXT_DST" || return 1
+  sudo_run install -m 0644 "$src/extension.js" "$src/metadata.json" "$SYS_EXT_DST/" || return 1
+  local cur
+  if cur="$(greeter_gsettings get org.gnome.shell enabled-extensions)" \
+     && greeter_gsettings set org.gnome.shell enabled-extensions "$(ext_list_add "$cur")"; then
+    info "Extension enabled for $GREETER_USER. The login screen loads it after a reboot."
+  else
+    warn "Could not enable the extension for $GREETER_USER."
+    return 1
+  fi
+}
+
+remove_greeter_extension() {
+  if [[ ! -d "$SYS_EXT_DST" ]]; then return 0; fi
+  if [[ "$DRY" -eq 1 ]]; then
+    info "Plan: disable the extension for ${GREETER_USER:-the greeter}; sudo rm -rf '$SYS_EXT_DST'"
+    return 0
+  fi
+  local cur
+  if [[ -n "$GREETER_USER" ]]; then
+    if ! cur="$(greeter_gsettings get org.gnome.shell enabled-extensions)" \
+       || ! greeter_gsettings set org.gnome.shell enabled-extensions "$(ext_list_remove "$cur")"; then
+      warn "Could not disable the extension for $GREETER_USER."
+    fi
+  fi
+  sudo_run rm -rf "$SYS_EXT_DST" && info "Removed $SYS_EXT_DST"
+}
+
+KEYBINDINGS="org.gnome.desktop.wm.keybindings"
+
+disable_greeter_shortcuts() {
+  local backup="$SYS_STATE_DIR/gdm-shortcuts.backup"
+  if [[ "$DRY" -eq 1 ]]; then
+    info "Plan: disable switch-input-source shortcuts for $GREETER_USER"
     return 0
   fi
   # Keep the first backup: on a reinstall the greeter shortcuts are already '[]'.
   if [[ -n "$(read_sys_file "$backup")" ]]; then
     info "Keeping the existing greeter shortcut backup: $backup"
   else
-    local val val2
-    val="$(sudo -u "$GREETER_USER" env "${envs[@]}" gsettings get org.gnome.desktop.wm.keybindings switch-input-source 2>/dev/null || echo '@as []')"
-    val2="$(sudo -u "$GREETER_USER" env "${envs[@]}" gsettings get org.gnome.desktop.wm.keybindings switch-input-source-backward 2>/dev/null || echo '@as []')"
+    local val val2 tmp
+    if ! val="$(greeter_gsettings get "$KEYBINDINGS" switch-input-source)" \
+       || ! val2="$(greeter_gsettings get "$KEYBINDINGS" switch-input-source-backward)"; then
+      warn "Could not read the greeter shortcuts. They stay unchanged."
+      return 1
+    fi
     sudo_run mkdir -p "$SYS_STATE_DIR"
-    local tmp
     tmp="$(sudo_run mktemp "${SYS_STATE_DIR}/gdm-shortcuts.backup.XXXXXX")" || { error "Failed to create temp file"; return 1; }
     sudo_run chmod 600 "$tmp"
     printf '%s\n' \
-      "gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"$val\"" \
-      "gsettings set org.gnome.desktop.wm.keybindings switch-input-source-backward \"$val2\"" \
+      "gsettings set $KEYBINDINGS switch-input-source \"$val\"" \
+      "gsettings set $KEYBINDINGS switch-input-source-backward \"$val2\"" \
       | sudo_run tee "$tmp" >/dev/null && sudo_run mv -f "$tmp" "$backup" || { sudo_run rm -f "$tmp"; error "Failed to write backup"; return 1; }
   fi
-  if sudo -u "$GREETER_USER" env "${envs[@]}" gsettings set org.gnome.desktop.wm.keybindings switch-input-source "[]" \
-     && sudo -u "$GREETER_USER" env "${envs[@]}" gsettings set org.gnome.desktop.wm.keybindings switch-input-source-backward "[]"; then
+  if greeter_gsettings set "$KEYBINDINGS" switch-input-source "[]" \
+     && greeter_gsettings set "$KEYBINDINGS" switch-input-source-backward "[]"; then
     info "Disabled language-switch shortcut for greeter ($GREETER_USER)."
   else
-    warn "Could not disable greeter shortcut (login screen not up)."
+    warn "Could not disable greeter shortcut."
   fi
+}
+
+# backup_value KEY: prints the value of KEY from a shortcut backup on stdin.
+backup_value() {
+  sed -n "s/^gsettings set $KEYBINDINGS $1 \"\(.*\)\"\$/\1/p"
+}
+
+# Returns 1 if the greeter shortcuts could not be restored.
+restore_greeter_shortcuts() {
+  local content key val
+  content="$(read_sys_file "$SYS_STATE_DIR/gdm-shortcuts.backup")"
+  if [[ -z "$content" || -z "$GREETER_USER" ]]; then return 0; fi
+  if [[ "$DRY" -eq 1 ]]; then
+    info "Plan: restore the shortcuts of $GREETER_USER"
+    return 0
+  fi
+  for key in switch-input-source switch-input-source-backward; do
+    val="$(backup_value "$key" <<<"$content")"
+    if [[ -n "$val" ]] && ! greeter_gsettings set "$KEYBINDINGS" "$key" "$val"; then
+      warn "Could not restore '$key' for $GREETER_USER (was: $val)."
+      return 1
+    fi
+  done
+  info "Greeter shortcuts restored."
 }
 
 install_system() {
@@ -612,6 +722,8 @@ install_system() {
   else
     info "X11 greeter does not need the 'input' group."
   fi
+
+  install_greeter_extension || true
 
   # 3. systemd system unit
   step "Writing systemd system unit"
@@ -650,6 +762,11 @@ $envs
 ExecStart=$greeter_exec
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+# ProtectHome=yes would also hide /run/user, where the greeter D-Bus socket is.
+ProtectHome=read-only
+PrivateNetwork=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -664,11 +781,11 @@ WantedBy=multi-user.target
   # 4. enable and try to start
   step "Enabling and starting the system service"
   if [[ "$DRY" -eq 1 ]]; then
-    info "Plan: sudo systemctl daemon-reload && systemctl enable --now $SERVICE"
+    info "Plan: sudo systemctl daemon-reload && systemctl enable && systemctl restart $SERVICE"
   else
     sudo_run systemctl daemon-reload
     sudo_run systemctl enable "$SERVICE" >/dev/null 2>&1 || warn "systemctl enable failed."
-    sudo_run systemctl start "$SERVICE" || true
+    sudo_run systemctl restart "$SERVICE" || true
     sleep 1
     case "$(systemctl is-active "$SERVICE" 2>/dev/null)" in
       active)
@@ -682,7 +799,7 @@ WantedBy=multi-user.target
   fi
 
   # 5. disable the greeter's own language-switch shortcut (best effort)
-  disable_greeter_shortcuts "$uid" || true
+  disable_greeter_shortcuts || true
 
   write_system_state
 }
@@ -691,6 +808,7 @@ WantedBy=multi-user.target
 
 EXT_UUID="gnome-layout-switch@gnome-layout-switch"
 EXT_DST="${HOME}/.local/share/gnome-shell/extensions/${EXT_UUID}"
+SYS_EXT_DST="/usr/share/gnome-shell/extensions/${EXT_UUID}"
 
 # Detect GNOME Shell major version (e.g. 42, 46, 48).
 # Returns empty string if detection fails.
@@ -917,7 +1035,7 @@ verify() {
   fi
 
   if [[ "$SESSION" == "wayland" ]]; then
-    if id -nG | tr ' ' '\n' | grep -qx "input"; then
+    if grep -qw "input" <<<"$(id -nG)"; then
       v_pass "user is in the 'input' group"
     else
       v_warn "user is not in the 'input' group in this session — log out and back in"
@@ -925,7 +1043,7 @@ verify() {
     check_backend
     local rc=0 out
     out="$(timeout 3 "$BIN" --auto-input --debug 2>&1)" || rc=$?
-    if grep -q "Auto-detected keyboard" <<<"$out"; then
+    if grep -q "Using input device" <<<"$out"; then
       v_pass "keyboard device auto-detected"
     else
       v_warn "no keyboard device detected — check the 'input' group and device"
@@ -947,6 +1065,11 @@ verify() {
       v_warn "DISPLAY is not set"
     fi
     check_backend
+    # The X server allows only one "xinput test-xi2 --root" at a time, so a
+    # second daemon cannot start next to the running service.
+    if systemctl --user is-active --quiet "$SERVICE" 2>/dev/null; then
+      return 0
+    fi
     local rc=0 out
     out="$(timeout 3 "$BIN" --debug 2>&1)" || rc=$?
     if [[ $rc -eq 124 ]]; then
@@ -979,7 +1102,7 @@ verify_system() {
     active) v_pass "system service is active" ;;
     *)      v_warn "system service not active now — it starts with the login screen" ;;
   esac
-  if id -nG "$GREETER_USER" 2>/dev/null | tr ' ' '\n' | grep -qx "input"; then
+  if in_input_group "$GREETER_USER"; then
     v_pass "greeter user in the 'input' group"
   else
     v_warn "greeter user not in the 'input' group"
@@ -1101,7 +1224,7 @@ rollback_user() {
 
   # 4) remove user from 'input' group only if the installer added them
   if [[ -f "$st" ]] && grep -q '^INPUT_USER_ADDED=1$' "$st"; then
-    if id -nG | tr ' ' '\n' | grep -qx "input"; then
+    if in_input_group "$USER"; then
       if [[ "$DRY" -eq 1 ]]; then
         info "Plan: sudo gpasswd -d $USER input"
       else
@@ -1152,7 +1275,8 @@ rollback_system() {
 
   # A user-only install leaves nothing here: skip, so no sudo prompt.
   if [[ ! -e "$SYS_UNIT_DIR/$SERVICE" && ! -e "$SYS_INSTALL_DIR/$APP" \
-        && ! -L "$SYS_INSTALL_DIR/$APP" && ! -d "$SYS_STATE_DIR" ]]; then
+        && ! -L "$SYS_INSTALL_DIR/$APP" && ! -d "$SYS_STATE_DIR" \
+        && ! -d "$SYS_EXT_DST" ]]; then
     info "No system install found."
     return 0
   fi
@@ -1160,6 +1284,7 @@ rollback_system() {
   # Read the root-owned state before step 4 deletes it.
   local state
   state="$(read_sys_file "$st")"
+  GREETER_USER="$(sed -n 's/^GREETER_USER=//p' <<<"$state")"
 
   # 1) stop + disable + remove the system service unit
   if [[ "$DRY" -eq 1 ]]; then
@@ -1197,9 +1322,8 @@ rollback_system() {
 
   # 3) greeter group removal (only if the installer added them)
   if grep -q '^INPUT_GDM_ADDED=1$' <<<"$state"; then
-    local gu
-    gu="$(sed -n 's/^GREETER_USER=//p' <<<"$state")"
-    if [[ -n "$gu" ]] && id -nG "$gu" 2>/dev/null | tr ' ' '\n' | grep -qx "input"; then
+    local gu="$GREETER_USER"
+    if [[ -n "$gu" ]] && in_input_group "$gu"; then
       if [[ "$DRY" -eq 1 ]]; then
         info "Plan: sudo gpasswd -d $gu input"
       else
@@ -1208,8 +1332,12 @@ rollback_system() {
     fi
   fi
 
-  # 4) system state dir
-  if [[ -d "$SYS_STATE_DIR" ]]; then
+  remove_greeter_extension || true
+
+  # 4) greeter shortcuts, then the system state dir that holds their backup
+  if ! restore_greeter_shortcuts; then
+    warn "Keeping $SYS_STATE_DIR: it holds the greeter shortcut backup."
+  elif [[ -d "$SYS_STATE_DIR" ]]; then
     if [[ "$DRY" -eq 1 ]]; then
       info "Plan: sudo rm -rf '$SYS_STATE_DIR'"
     else

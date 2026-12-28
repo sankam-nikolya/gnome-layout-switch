@@ -16,7 +16,7 @@ https://github.com/sankam-nikolya/gnome-layout-switch
 - `build.sh` — Docker-based build script
 - `Dockerfile` — Multi-stage build (golang:1.27-alpine)
 - `Makefile` — Build, lint, format, CI targets
-- `.golangci.yml` — 68 linters enabled
+- `.golangci.yml` — 49 linters enabled
 - `README.md` — User documentation
 - `CONTRIBUTING.md` — Contributor guide
 - `CHANGELOG.md` — Version history (Keep a Changelog format)
@@ -43,9 +43,9 @@ https://github.com/sankam-nikolya/gnome-layout-switch
 
 - `main()` — Entry point, flag parsing, config loading, mode selection
 - `switchLayout()` — Tries backends in order to switch layout
-- `directEvent()` — Wayland: reads from /dev/input/eventX
+- `directEvent()` — Wayland: reads all keyboards from /dev/input/eventX, follows hotplug
 - `xinputMode()` — X11: uses xinput test-xi2
-- `findKeyboardEvent()` — Auto-detects keyboard device from /proc/bus/input/devices
+- `findKeyboardEvents()` — Finds keyboards by their key bitmap from /proc/bus/input/devices
 - `installService()` — Generates systemd user service unit
 
 ## Build & Install
@@ -80,7 +80,7 @@ systemctl --user enable --now gnome-layout-switch.service
 
 ```bash
 make fmt       # Format with gofumpt
-make lint      # Run all 68 linters
+make lint      # Run all 49 linters
 make lint-fix  # Auto-fix issues
 make ci        # Lint + build (CI pipeline)
 ```
